@@ -1,0 +1,1449 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Salto Selvático</title>
+<meta name="claude:search" content="Juego VR de locomoción con las manos, estilo Gorilla Tag, para Meta Quest con WebXR. Se explora un bosque y una cueva, se pican minerales, se venden y se compran picos y mochilas.">
+<style>
+:root{--hoja:#1f4d3a;--crema:#fff6dc;--mango:#ffb23e;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--hoja:#12301f;--crema:#f3e9c8;color-scheme:dark}}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--hoja);font-family:"Trebuchet MS",system-ui,sans-serif;color:var(--crema)}
+canvas{position:fixed;inset:0;touch-action:none;display:block}
+#hud{position:fixed;top:0;left:0;right:0;padding:calc(8px + env(safe-area-inset-top,0px)) 14px 0;display:flex;justify-content:space-between;font-weight:700;pointer-events:none;text-shadow:0 2px 0 #0008}
+#hud2{position:fixed;top:calc(34px + env(safe-area-inset-top,0px));left:0;right:0;text-align:center;font-weight:700;font-size:.95rem;pointer-events:none;text-shadow:0 2px 0 #000a;color:var(--crema)}
+#aviso{position:fixed;left:0;right:0;top:28%;text-align:center;font-weight:800;font-size:1.3rem;pointer-events:none;opacity:0;transition:opacity .35s;text-shadow:0 2px 0 #000,0 0 8px #000}
+#dbg{position:fixed;left:10px;bottom:calc(8px + env(safe-area-inset-bottom,0px));font:12px/1.4 monospace;white-space:pre;pointer-events:none;text-shadow:0 1px 0 #000b}
+#menu{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:20px;text-align:center;background:var(--hoja);overflow:auto}
+h1{margin:0;font-size:2.2rem}
+p{margin:0;max-width:34ch;line-height:1.4}
+button{font:700 1.2rem "Trebuchet MS",sans-serif;background:var(--mango);color:#2b1a00;border:0;border-radius:14px;padding:12px 34px;box-shadow:0 5px 0 #9a6412;cursor:pointer}
+#params{max-width:min(92vw,420px);width:100%;text-align:left;font-size:.9rem}
+#params summary{cursor:pointer;font-weight:700;text-align:center;margin-bottom:6px}
+.prm{display:flex;flex-direction:column;gap:2px;margin:6px 0;font-size:.85rem}
+.prm input{width:100%}
+button.mini{font-size:.9rem;padding:6px 16px;box-shadow:0 3px 0 #9a6412;margin-top:6px}
+#agarrar{position:fixed;right:12px;bottom:calc(14px + env(safe-area-inset-bottom,0px));padding:16px 18px;font-size:1rem;touch-action:none;user-select:none;-webkit-user-select:none}
+#guardar{position:fixed;right:12px;bottom:calc(86px + env(safe-area-inset-bottom,0px));padding:10px 14px;font-size:1rem}
+</style>
+</head>
+<body>
+<div id="hud"><span id="quedan"></span><span id="estado"></span><span id="tiempo"></span></div>
+<div id="hud2"></div>
+<div id="aviso"></div>
+<div id="menu">
+<h1>Salto Selvático</h1>
+<p id="msg">Atrapa a los 3 bichos rosados usando solo tus manos. Uno se esconde en la cueva.</p>
+<p>Juego solo para Meta Quest. Muévete empujando suelo y paredes con las manos.</p>
+<p>Gatillo: índice. Grip: dedo medio. A/X: pulgar. Gatillo o grip cerca de un pico o mineral: agarrar; al soltar, cae. Joystick derecho: girar.</p>
+<p>Al comprar un pico cae frente a ti: agárralo, pica, y déjalo donde quieras (puedes subirte encima). Para trepar, apoya la mano en una pared o borde y tira hacia abajo.</p>
+<p>Mochila: llévate una mano detrás del hombro y aprieta para sacarla; suéltala junto a tu espalda para ponértela o lejos para dejarla en el suelo. Echa minerales por su boca; para vaciarla, voltéala boca abajo.</p>
+<button id="vr" disabled>Buscando visor…</button>
+<p id="vrinfo" role="status"></p>
+<details id="params"><summary>Parámetros de física</summary><div id="pbox"></div></details>
+</div>
+<script>
+// Si algo falla al cargar, mostrarlo en pantalla en vez de quedarse en "Buscando visor"
+addEventListener('error',e=>{const el=document.getElementById('vrinfo');if(el)el.textContent='Error al cargar: '+(e.message||'no se pudo descargar un archivo')},true);
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const V=THREE.Vector3;
+const texto=(el,s)=>{if(el._s!==s){el._s=s;el.textContent=s}};
+
+/* =====================================================
+   1. PARÁMETROS AJUSTABLES  (física y mapa)
+   ===================================================== */
+const CFG={
+  impulso:.95,       // multiplicador de la velocidad al soltar las manos (antes 1.15: disparaba demasiado)
+  vMax:8.5,          // velocidad máxima (m/s) (antes 11)
+  gravedad:13,       // m/s² (antes 11: flotaba mucho)
+  friccion:3.5,      // damping horizontal en suelo (1.2 era hielo; 5 te frenaba en seco)
+  dampAire:.25,      // resistencia lineal del aire (antes .06)
+  dragCuad:.035,     // arrastre extra proporcional a la velocidad: frena los lanzamientos fuertes
+  rebote:.3,         // restitución al caer (0 = sin rebote, 1 = elástico)
+  escalon:.4,        // altura máx. de borde que el cuerpo sube solo al caminar contra él
+  rebMin:3.5,        // velocidad mínima de impacto para rebotar
+  agarrePared:16,    // cuánto se apaga el deslizamiento al sostenerte de una pared/borde
+  trepar:.3,         // refuerzo (×) al tirar hacia abajo apoyado en una pared
+  mantle:1.1,        // impulso (m/s) arriba y adelante al llegar al borde superior
+  mochUmbral:-.45,   // la mochila en la mano vacía minerales cuando su vector 'arriba' (up.y) baja de este valor
+  mochIntervalo:.25  // segundos entre un mineral y el siguiente al vaciar
+};
+const MAPA={
+  mitad:40,          // el mapa mide 80x80 m
+  techoCueva:-2.5,   // parte baja del suelo exterior = techo de las cuevas
+  sueloCueva:-8,     // altura del suelo de las cuevas
+  entradaZ:-21,      // la sala de la cueva empieza al norte (z < -21); se llega por el túnel del oeste del lobby
+  spawn:{hub:new V(0,.6,31),cueva:new V(0,-7.4,-34)},  // hub = habitación de spawn (lobby)
+  giro:{hub:0,cueva:0},  // yaw inicial en cada spawn; 0 = mirando al norte (-z)
+  lobby:{x:10,z0:25,z1:39,techo:6.5}  // límites de la habitación de spawn
+};
+
+const Bus={f:{},on(e,fn){(this.f[e]=this.f[e]||[]).push(fn)},emit(e,d){(this.f[e]||[]).forEach(fn=>fn(d))}};
+const Jugador={mineral:0};
+const P=k=>CFG[k];
+// Menú de parámetros en pantalla (visible en el menú 2D antes de entrar a VR)
+const PARAMS=[['impulso','Impulso al soltar',.4,1.6,.05],['vMax','Velocidad máx. (m/s)',4,14,.5],['gravedad','Gravedad',6,20,.5],
+  ['friccion','Fricción del suelo',.5,10,.1],['dampAire','Arrastre del aire',0,1,.02],['dragCuad','Arrastre por velocidad',0,.12,.005],
+  ['rebote','Rebote',0,.9,.05],['rebMin','Rebote: vel. mínima',1,8,.25],['escalon','Escalón automático (m)',.1,.8,.05],
+  ['agarrePared','Agarre en pared',2,30,1],['trepar','Fuerza de trepar',0,1,.05],['mantle','Impulso al subir borde',0,3,.1],
+  ['mochUmbral','Mochila: vaciar si up.y <',-.95,-.1,.05],['mochIntervalo','Mochila: s entre minerales',.1,.8,.05]];
+const PDEF=Object.assign({},CFG);
+(function(){
+  const box=$('pbox');if(!box)return;const filas=[];
+  PARAMS.forEach(([k,n,mn,mx,st])=>{
+    const r=document.createElement('label'),sp=document.createElement('span'),i=document.createElement('input');
+    r.className='prm';i.type='range';i.min=mn;i.max=mx;i.step=st;i.value=CFG[k];
+    const act=()=>{CFG[k]=+i.value;sp.textContent=n+': '+CFG[k]};i.oninput=act;act();
+    filas.push(()=>{i.value=PDEF[k];act()});r.append(sp,i);box.append(r);
+  });
+  const b=document.createElement('button');b.className='mini';b.textContent='Restablecer';b.onclick=()=>filas.forEach(f=>f());box.append(b);
+})();
+
+/* =====================================================
+   3. ESCENA Y LUCES
+   ===================================================== */
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+document.body.prepend(renderer.domElement);
+const scene=new THREE.Scene();
+const cA=new THREE.Color(0x8fd3e8),cB=new THREE.Color(0x1a2236);   // cielo / cueva
+scene.background=new THREE.Color(cA);
+scene.fog=new THREE.Fog(cA,30,90);
+const cam=new THREE.PerspectiveCamera(75,1,.05,150);
+cam.rotation.order='YXZ';
+const hemi=new THREE.HemisphereLight(0xffffff,0x44663a,.9);
+const sol=new THREE.DirectionalLight(0xfff0c0,.7);sol.position.set(5,10,3);
+const lampara=new THREE.PointLight(0xffe0a0,0,16,2);   // linterna de cueva
+scene.add(cam,hemi,sol);cam.add(lampara);
+function resize(){renderer.setSize(innerWidth,innerHeight);cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix()}
+addEventListener('resize',resize);resize();
+
+let zona='exterior',mezcla=0,calido=0;
+const cBlanco=new THREE.Color(0xffffff),cCalido=new THREE.Color(0xffd9a0);
+function actualizarZona(dt){
+  const L=MAPA.lobby;
+  const tunel=pos.x<-10.5&&pos.x>-24&&pos.z>29&&pos.z<37&&pos.y<5;   // pasillo cubierto hacia la cueva (oeste del lobby)
+  zona=pos.y<MAPA.techoCueva-.1||tunel?'cueva':(Math.abs(pos.x)<L.x&&pos.z>L.z0&&pos.z<L.z1&&pos.y<L.techo?'lobby':'exterior');
+  mezcla+=((zona==='cueva'?1:0)-mezcla)*Math.min(1,dt*3);
+  scene.background.copy(cA).lerp(cB,mezcla);scene.fog.color.copy(scene.background);
+  scene.fog.near=30-18*mezcla;scene.fog.far=110-50*mezcla;
+  hemi.intensity=1.0-.6*mezcla;   // cueva clara y legible, nada de oscuridad total
+  calido+=((zona==='lobby'?1:0)-calido)*Math.min(1,dt*3);hemi.color.copy(cBlanco).lerp(cCalido,calido*.6);   // tinte cálido en el spawn
+  sol.intensity=.7-.4*mezcla;
+  lampara.intensity=2.2*mezcla*(.94+.06*Math.sin(performance.now()/130));
+  faros.forEach(f=>f.luz.intensity=1.8*mezcla);
+}
+
+/* =====================================================
+   4. MAPA: spawn (lobby) + bosque exterior + UNA sola cueva
+   Ruta a la cueva: puerta CUEVA (muro oeste del lobby) -> pasillo cubierto -> escalera hacia el oeste
+   -> túnel subterráneo hacia el norte -> sala de la cueva. No hay ninguna entrada en el bosque.
+   ===================================================== */
+const solids=[];
+const mat=c=>new THREE.MeshLambertMaterial({color:c});
+const matS=c=>new THREE.MeshStandardMaterial({color:c,roughness:1,metalness:0}); // roca: recibe bien la linterna
+function box(x,y,z,w,h,d,c,roca){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),roca?matS(c):mat(c));
+  m.position.set(x,y,z);scene.add(m);m.updateMatrixWorld();
+  m.aabb=new THREE.Box3().setFromObject(m);solids.push(m);
+}
+const _mb={};
+const matB=c=>_mb[c]||(_mb[c]=new THREE.MeshBasicMaterial({color:c}));   // material sin luz, compartido por color
+function deco(x,y,z,w,h,d,c){const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),matB(c));m.position.set(x,y,z);scene.add(m)}   // sin colisión
+function cartelMundo(txt,col,x,y,z,w,h,rotY){
+  const cn=document.createElement('canvas');cn.width=512;cn.height=Math.round(512*h/w);
+  const c=cn.getContext('2d');c.fillStyle=col;c.fillRect(0,0,cn.width,cn.height);
+  c.fillStyle='#fff';c.font='bold '+Math.round(cn.height*.6)+'px sans-serif';c.textAlign='center';c.textBaseline='middle';
+  c.fillText(txt,256,cn.height/2+4,480);
+  const m=new THREE.Mesh(new THREE.PlaneGeometry(w,h),new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(cn),fog:false}));
+  m.position.set(x,y,z);m.rotation.y=rotY||0;scene.add(m);
+}
+
+/* ---------- 4A. SUELO Y LÍMITES ---------- */
+// Una sola losa de 2.5 m (techo de la cueva). Único hueco: la bajada del túnel (x -23..-13, z 30..36), dentro del pasillo cubierto.
+const G=0x5aa04a;
+box(0,-1.25,-5,80,2.5,70,G);                                         // z -40..30
+box(-31.5,-1.25,33,17,2.5,6,G);box(13.5,-1.25,33,53,2.5,6,G);        // z 30..36 (hueco x -23..-13)
+box(0,-1.25,38,80,2.5,4,G);                                          // z 36..40
+[[0,-40.5,82,1],[0,40.5,82,1],[-40.5,0,1,82],[40.5,0,1,82]].forEach(a=>box(a[0],-1,a[1],a[2],20,a[3],0x6b7f5a));
+
+/* ---------- 4B. BOSQUE / EXTERIOR ---------- */
+const VERDES=[0x2f8a4a,0x3fa055,0x256f3b,0x58b85a,0x1f5d34,0x6fc060];
+const TRONCOS=[0x8a5a34,0x7a4c2b,0x9a6a40,0x6e4426];
+// Árbol: tronco + 2-3 copas escalonadas + rama lateral con copa baja (apoyos a media altura). Todo sólido.
+function arbol(x,z,h,g,s,i){
+  const n=VERDES.length,tr=TRONCOS[i%4],L=1.9,dx=i%2?1:-1,bh=h*.55;
+  box(x,h/2,z,g,h,g,tr);
+  box(x,h+.25,z,s,.5,s,VERDES[i%n]);
+  box(x,h+.95,z,s*.68,.9,s*.68,VERDES[(i+2)%n]);
+  if(i%2===0)box(x,h+1.7,z,s*.38,.7,s*.38,VERDES[(i+4)%n]);
+  box(x+dx*(g/2+L/2),bh,z,L,.3,.3,tr);
+  box(x+dx*(g/2+L),bh+.35,z,1.8,.4,1.8,VERDES[(i+1)%n]);
+  if(i%3===0){box(x,bh+1.2,z-dx*(g/2+L/2),.3,.3,L,tr);box(x,bh+1.55,z-dx*(g/2+L),1.6,.4,1.6,VERDES[(i+3)%n])}
+}
+[[-9,-8,5,1.2,4.5],[8,-10,7,1.6,5.5],[17,7,4.5,1,3.6],[-12,9,6.5,1.4,5],[0,-15,8,1.8,6],[-6,14,5.5,1.2,4.2],
+ [-30,-10,6,1.5,5],[30,-12,4,1.1,3.4],[32,12,7.5,1.7,5.5],[-33,2,5,1.3,4],[16,28,6,1.4,4.4],[-14,21,5.5,1.2,4.2],
+ [-20,-26,6.5,1.5,5],[13,-30,5.5,1.2,4.2],[35,-30,7,1.8,5.5],[-36,-22,4.5,1.1,3.6],[22,-16,5,1.3,4.4],[-4,-32,7,1.5,5]]
+  .forEach(([x,z,h,g,s],i)=>arbol(x,z,h,g,s,i));
+// Rocas de varios tamaños (pequeñas, medianas y dos peñascos)
+const PIEDRAS=[0x9b9a8c,0x8a897c,0xa8a596];
+[[-4,.5,-5,3,1],[-6.5,1,-6.5,2,2],[6,.6,0,3,1.2],[8.5,1.2,-2,2,2.4],[-3,.4,7,5,.8],[14,1,-12,4,2],[-20,.5,15,4,1],[16,.4,10,3,.8],
+ [-16,.4,-6,2,.8],[4,.35,-8,1.4,.7],[22,.5,6,2.5,1],[-28,.6,-22,3,1.2],[12,.3,-20,1.2,.6],[34,.5,-18,2.2,1],[-8,.3,2,1.4,.6],
+ [-34,1.4,-31,5,2.8],[30,1.5,-30,5,3]]
+  .forEach(([x,y,z,w,h],i)=>box(x,y,z,w,h,w,PIEDRAS[i%3]));
+// Troncos caídos y muros bajos (apoyos para impulsarse y rebotar)
+box(13,.4,-4,5,.8,.8,0x7a4c2b);box(-14,.45,-3,.9,.9,5,0x6e4426);box(20,.4,-21,5,.8,.8,0x8a5a34);box(-10,.4,20,5,.8,.8,0x7a4c2b);
+box(10,.6,18,8,1.2,.8,0x9b9a8c);box(-16,.6,-27,.8,1.2,8,0x9b9a8c);box(-30,.6,-20,10,1.2,.8,0x8a897c);
+// Montículos escalonados
+box(27,.4,-3,9,.8,9,0x6aae55);box(27,1.2,-3,5,.8,5,0x78bd5f);box(27,2,-3,2.4,.8,2.4,0x86c96a);
+box(-14,.35,-16,8,.7,8,0x6aae55);box(-14,1.05,-16,4.5,.7,4.5,0x78bd5f);
+box(8,.35,-28,7,.7,7,0x6aae55);box(8,1.05,-28,3.5,.7,3.5,0x78bd5f);
+// Colinas escalonadas y plataformas elevadas (originales)
+box(24,1,22,16,2,16,0x7a9a4a);box(24,3,22,10,2,10,0x7a9a4a);box(24,5,22,5,2,5,0x7a9a4a);
+box(-26,.75,22,14,1.5,14,0x7a9a4a);box(-28,2.25,24,7,1.5,7,0x7a9a4a);
+[[-22,3,-2,5],[-24,4.5,-7,4],[-22,5.5,-13,4],[-24,7,-18,4]].forEach(([x,y,z,w])=>box(x,y,z,w,.5,w,0xc9b27a));
+// Arbustos bajos (decoración sin colisión)
+const geoArb=new THREE.IcosahedronGeometry(1,0),matsArb=[0x2f7a3d,0x3a8f48,0x28693a].map(mat);
+[[-8,4,.8],[-9.5,5.2,.6],[6,14,.7],[8.2,12.5,.9],[-16,2,.8],[12,-8,.7],[15,-6,.9],[-3,-12,.7],[18,-16,.8],[-18,-14,.9],
+ [26,-12,.7],[-12,18,.8],[30,4,.9],[-28,10,.8],[2,-22,.7],[-24,-30,.9],[24,-26,.8],[-5,-24,.6]]
+  .forEach(([x,z,r],i)=>{const m=new THREE.Mesh(geoArb,matsArb[i%3]);m.position.set(x,r*.55,z);m.scale.set(r*1.3,r*.8,r*1.1);m.rotation.y=i;scene.add(m)});
+// Sendero de tierra desde la salida del spawn (decoración plana, sin colisión)
+function senda(pts,w,c){
+  pts.forEach(([x,z],i)=>{
+    const d=new THREE.Mesh(new THREE.CylinderGeometry(w/2,w/2,.04,12),matB(c));d.position.set(x,.02,z);scene.add(d);
+    if(i){const [px,pz]=pts[i-1],l=Math.hypot(x-px,z-pz);
+      const s=new THREE.Mesh(new THREE.BoxGeometry(w,.04,l),matB(c));s.position.set((x+px)/2,.02,(z+pz)/2);s.rotation.y=Math.atan2(x-px,z-pz);scene.add(s)}
+  });
+}
+// Cielo y bosque con vida: sol, nubes, flores y pájaros (decoración sin colisión)
+const matSolV=new THREE.MeshBasicMaterial({color:0xfff2a8,fog:false}),matNube=new THREE.MeshBasicMaterial({color:0xffffff,fog:false});
+const solVis=new THREE.Mesh(new THREE.SphereGeometry(5,16,12),matSolV);solVis.position.set(30,55,-60);scene.add(solVis);
+for(let i=0;i<10;i++){
+  const a=i*.63+.4,R=55+(i%3)*8,y=36+(i%4)*4,g=new THREE.Group();
+  [[0,0,0,12,3,6],[4,1.4,1,7,2.6,5],[-4.5,.8,-1,6,2.2,4.5]].forEach(([x,yy,z,w,h,d])=>{const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),matNube);m.position.set(x,yy,z);g.add(m)});
+  g.position.set(Math.cos(a)*R,y,Math.sin(a)*R-6);g.rotation.y=a;scene.add(g);
+}
+const FLORES=[0xff6fa5,0xffd84a,0xffffff,0xb08cff];
+for(let i=0;i<70;i++){
+  const a=Math.sin(i*12.9898)*43758.5453,b=Math.sin(i*78.233)*12543.17,x=((a%1+1)%1)*70-35,z=((b%1+1)%1)*50-32;
+  deco(x,.12,z,.08,.24,.08,0x3a8f48);deco(x,.3,z,.2,.12,.2,FLORES[i%4]);
+}
+const aves=[];
+for(let i=0;i<8;i++){
+  const g=new THREE.Group(),c=new THREE.Mesh(new THREE.BoxGeometry(.3,.15,.5),mat([0xff7a3d,0x4fa3ff,0xffd84a,0xff5d8f][i%4]));g.add(c);
+  const alas=[-1,1].map(sg=>{const w=new THREE.Mesh(new THREE.BoxGeometry(.45,.03,.25),c.material);w.position.x=sg*.3;g.add(w);return w});
+  scene.add(g);aves.push({g,alas,cx:(i%2?-1:1)*(6+i*2.5),cz:-4-i*3,r:6+(i%3)*3,h:9+(i%4)*1.5,w:.35+.05*i,ph:i});
+}
+function vida(){
+  const T=performance.now()/1000;
+  for(const a of aves){
+    const ang=T*a.w+a.ph;
+    a.g.position.set(a.cx+Math.cos(ang)*a.r,a.h+Math.sin(T+a.ph)*.6,a.cz+Math.sin(ang)*a.r);
+    a.g.rotation.y=Math.atan2(-Math.sin(ang),Math.cos(ang));
+    const f=Math.sin(T*10+a.ph)*.6;a.alas[0].rotation.z=f;a.alas[1].rotation.z=-f;
+  }
+}
+senda([[-5,24],[-5,20],[-1,16],[1,10],[2,4],[1,-3],[-1,-9],[3,-14],[6,-20]],2.4,0xd8c28a);
+
+/* ---------- 4C. SPAWN (lobby): x -10..10, z 25..39, techo a 6.5 ----------
+   Salidas: EXTERIOR/BOSQUE (muro norte, x -7..-3, verde) y CUEVA (muro oeste, z 30..36, naranja). */
+const LB=0x8a8f98;
+box(10,3,32,1,6,14,LB);                                                              // muro este
+box(-10,3,27.5,1,6,5,LB);box(-10,3,37.5,1,6,3,LB);box(-10,5.25,33,1,1.5,6,LB);       // muro oeste con puerta CUEVA (z 30..36)
+box(0,3,39,21,6,1,LB);box(0,6.25,32,21,.5,14,LB);                                    // fondo y techo
+box(-8.5,3,25.5,3,6,1,LB);box(3.5,3,25.5,13,6,1,LB);box(-5,5.25,25.5,4,1.5,1,LB);    // muro norte con puerta EXTERIOR (x -7..-3)
+// marcos de las puertas
+[[-7.25,25.5],[-2.75,25.5]].forEach(([x,z])=>box(x,2.25,z,.5,4.5,1.2,0x2fbf5a));box(-5,4.75,25.5,4.5,.5,1.2,0x2fbf5a);
+[29.75,36.25].forEach(z=>box(-10,2.25,z,1.2,4.5,.5,0xff8a1f));box(-10,4.75,33,1.2,.5,7,0xff8a1f);
+// señalización
+cartelMundo('↑ BOSQUE','#1f8a3f',-5,5.5,26.15,4,.9);
+cartelMundo('← CUEVA','#b85a10',-9.35,5.4,33,4,.9,Math.PI/2);
+cartelMundo('↓ CUEVA','#b85a10',-22.95,3.2,33,4,.9,Math.PI/2);    // fondo del pasillo, mirando a la escalera
+cartelMundo('SALTO SELVÁTICO','#1f4d3a',0,3.3,38.34,7,1.6,Math.PI);deco(0,3.3,38.38,7.6,2,.04,0xffb23e);
+// plataforma de spawn (anillos concéntricos) y flechas en el suelo hacia cada salida
+[[2.2,.03,0x3a3f4a],[1.8,.05,0xfff6dc],[1.4,.07,0xffb23e],[.5,.09,0xfff6dc]].forEach(([r,h,c])=>{
+  const m=new THREE.Mesh(new THREE.CylinderGeometry(r,r,h,28),matB(c));m.position.set(0,h/2,31);scene.add(m);
+});
+[[-5,29.3],[-5,27.6]].forEach(([x,z])=>deco(x,.02,z,1.2,.04,1.2,0x2fbf5a));
+[[-3.6,33],[-5.6,33],[-7.6,33],[-11.5,33]].forEach(([x,z])=>deco(x,.02,z,1.2,.04,1.2,0xff8a1f));
+// zócalo oscuro + franja dorada en las paredes, columnas de esquina
+function franjas(y,h,c){
+  [[9.45,32.25,.1,12.5],[0,38.45,19,.1],[-8.5,26.05,2,.1],[3.5,26.05,12,.1],[-9.45,27.75,.1,3.5],[-9.45,37.5,.1,2]]
+    .forEach(([x,z,w,d])=>deco(x,y,z,w,h,d,c));
+}
+franjas(.25,.5,0x4a505c);franjas(3.2,.3,0xffb23e);
+[[9.15,26.35],[-9.15,26.35],[9.15,38.15],[-9.15,38.15]].forEach(([x,z])=>{deco(x,3,z,.7,6,.7,0xc9b27a);deco(x,5.95,z,.9,.2,.9,0xffb23e)});
+// lámparas de techo, tira de luz central y apliques (luz falsa: sin PointLight, barato en Quest)
+[[-5,29],[5,29],[-5,35],[5,35]].forEach(([x,z])=>{deco(x,5.95,z,1.4,.1,1.4,0x4a505c);deco(x,5.75,z,1,.3,1,0xffe08a)});
+deco(0,5.97,32,.5,.06,11,0xffe9b0);
+[[9.3,29],[9.3,35],[-9.3,27.7]].forEach(([x,z])=>deco(x,3.8,z,.3,.5,.4,0xffe08a));
+[[-5,38.3],[5,38.3]].forEach(([x,z])=>deco(x,3.8,z,.4,.5,.3,0xffe08a));
+
+/* ---------- 4D. LA CUEVA (única) ---------- */
+const RC=0x2f2c33,RS=0x24222b,RF=0x1d1b23,RP=0x34313b;
+// 1) pasillo cubierto en superficie (x -24..-10.5, z 29..37)
+box(-17.25,2.5,29.5,13.5,5,1,RC,true);box(-17.25,2.5,36.5,13.5,5,1,RC,true);   // muros
+box(-17.25,4.75,33,13.5,.5,8,RC,true);box(-23.5,2.5,33,1,5,6,RC,true);         // techo y tapa oeste
+// 2) escalera hacia el oeste: 8 escalones de 1 m (x -13 -> -23), muros del hueco bajo la losa
+box(-18,-6.75,29.5,10,8.5,1,RC,true);box(-18,-6.75,36.5,10,8.5,1,RC,true);
+for(let i=0;i<8;i++){const top=-(i+1);box(-13-1.25*(i+.5),(top-11)/2,33,1.25,top+11,6,RS,true)}
+// 3) túnel subterráneo (x -30..-23, z 36 -> -21). El techo es la losa exterior: no se ve el cielo
+box(-26.5,-9,8,9,2,58,RF,true);                                                // suelo
+box(-30.5,-6.75,8,1,8.5,58,RC,true);box(-22.5,-6.75,4,1,8.5,50,RC,true);      // muros oeste y este
+box(-22,-6.75,36.5,18,8.5,1,RC,true);                                          // muro sur (cierra el rellano)
+// salientes rocosos y estalactitas del túnel
+box(-29.4,-5.5,22,1.2,5,2.2,RS,true);box(-23.6,-6,14,1.2,4,2.2,RS,true);box(-29.4,-6,2,1.2,4,2.2,RS,true);box(-23.6,-5.5,-10,1.2,5,2.2,RS,true);
+function estalactita(x,z,w=1.6){box(x,-3.25,z,w,1.5,w,RS,true);box(x,-4.7,z,w*.45,1.4,w*.45,RP,true)}
+function estalagmita(x,z){box(x,-7.2,z,1.6,1.6,1.6,RS,true);box(x,-5.7,z,.7,1.4,.7,RP,true)}
+function pilar(x,z){box(x,-5.25,z,1.8,5.5,1.8,RP,true);box(x,-7.5,z,2.8,1,2.8,RS,true);box(x,-3.1,z,2.8,1.2,2.8,RS,true)}
+[[-28,24],[-25,10],[-28,-2],[-25,-14]].forEach(([x,z])=>estalactita(x,z,1.3));
+// 4) sala de la cueva (z -21..-40): suelo, muro norte con la boca del túnel, divisorias, pilares, estalactitas
+box(0,-9,-30,80,2,20,RF,true);
+box(-35.5,-5.25,-20.5,9,5.5,1,RS,true);box(9,-5.25,-20.5,62,5.5,1,RS,true);   // muro norte (boca del túnel x -30..-23)
+box(-12,-5.25,-33,1.5,5.5,14,RS,true);box(12,-5.25,-28,1.5,5.5,14,RS,true);
+box(-26,-5.25,-33,1.5,5.5,10,RS,true);box(26,-5.25,-30,1.5,5.5,12,RS,true);
+[[0,-29],[-20,-35],[20,-28],[36,-38],[-6,-23]].forEach(a=>pilar(...a));
+[[-14,-28],[7,-25],[-20,-28],[20,-36],[30,-24],[-33,-37],[-2,-35],[14,-36]].forEach(a=>estalactita(...a));
+[[4,-32],[-34,-24],[22,-30],[-1,-38],[16,-24],[-18,-23]].forEach(a=>estalagmita(...a));
+box(-33,-5.5,-31,5,.5,10,RP,true);box(33,-5.5,-31,5,.5,10,RP,true);                // repisas
+box(-29,-7.4,-31,3,1.2,3,RP,true);box(29.3,-7.4,-31,2.6,1.2,3,RP,true);          // peldaños hacia las repisas
+// racimos de cristales luminosos (decoración sin luz real)
+const geoCr=new THREE.OctahedronGeometry(1,0);
+function brillo(x,y,z,c,n){
+  for(let i=0;i<n;i++){
+    const s=.14+.1*((i*3)%5)/4,k=new THREE.Mesh(geoCr,matB(c));
+    k.scale.set(s,s*2.6,s);k.position.set(x+Math.cos(i*2.4)*.35,y+s*1.2,z+Math.sin(i*2.4)*.35);
+    k.rotation.set(Math.sin(i)*.4,i,Math.cos(i)*.4);scene.add(k);
+  }
+}
+[[-29.5,-8,22,0x40e0c0,4],[-23.5,-8,8,0x5fd0ff,3],[-29.5,-8,-6,0xb36bff,4],
+ [-38,-8,-25,0x5fd0ff,4],[-14,-8,-38,0xb36bff,3],[8,-8,-24,0x40e0c0,3],[24,-8,-39,0x5fd0ff,4],[38,-8,-34,0xb36bff,4],[-24,-8,-39,0x40e0c0,3]]
+  .forEach(a=>brillo(...a));
+// -- Faroles de cueva (luz puntual tenue; solo se encienden al entrar). 5 luces en total para cuidar el rendimiento.
+const faros=[];
+function farol(x,y,z,c){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(.3,.3,.3),new THREE.MeshLambertMaterial({color:c,emissive:c}));m.position.set(x,y,z);scene.add(m);
+  const luz=new THREE.PointLight(c,0,14,2);luz.position.set(x,y,z);scene.add(luz);faros.push({m,luz});
+}
+[[-17,3.6,33,0xffa550],[-26.5,-4.2,14,0xffa550],[-26.5,-4.2,-8,0xffa550],[0,-4,-27,0xffa550],[30,-4,-33,0x6aa8ff]].forEach(a=>farol(...a));
+
+/* =====================================================
+   5. ECONOMÍA DE MINERÍA (minerales · tamaños · picos · mochilas · tienda · máquina de venta)
+   5.1 Parámetros   5.2 Minerales/tamaños/picos/mochilas   5.3 Formas y depósitos   5.4 Piezas sueltas
+   5.5 Pico y mochila visibles   5.6 Tienda   5.7 Máquina de venta   5.8 Bucle (economia/minar)   5.9 HUD
+   ===================================================== */
+
+/* ---------- 5.1 PARÁMETROS DE ECONOMÍA (todo se ajusta aquí) ---------- */
+const ECO={
+  monedasIni:80,        // saldo de prueba al empezar (debug: tecla M = +100; en VR, stick derecho pulsado = +100)
+  capBase:4,            // capacidad SIN mochila (bolsillos), en unidades de peso
+  respawnNodo:35,       // segundos para que un depósito roto reaparezca
+  piezasPorNodo:[3,5],  // piezas que suelta un depósito al romperse [mín,máx] (+ bonus del pico)
+  radioAuto:1.7,        // m: recogida automática (pantalla/ratón)
+  radioMano:.45,        // m: recogida con la mano (VR)
+  maxPiezas:70,         // tope de piezas sueltas en el mapa (se borran las más viejas)
+  vidaPieza:240,        // s que dura una pieza suelta
+  danoPuno:.25          // daño de las manos desnudas (sin pico)
+};
+
+/* ---------- 5.2 DATOS: TAMAÑOS, MINERALES, PICOS Y MOCHILAS ---------- */
+// TAMAÑOS: prob = probabilidad relativa (se normaliza) · mult = multiplicador de valor · peso = espacio en mochila · esc = tamaño en metros
+const TAMANOS={
+  chico:  {nombre:'Chico',  prob:.65,mult:1,  peso:1,esc:.42},
+  mediano:{nombre:'Mediano',prob:.25,mult:2.2,peso:2,esc:.64},
+  grande: {nombre:'Grande', prob:.10,mult:4.5,peso:3,esc:.95}
+};
+// MINERALES: valor = monedas de una pieza CHICA · vida = golpes (de daño 1) que aguanta el depósito · formas = siluetas posibles
+const MINERALES={
+  hierro:   {nombre:'Hierro Oscuro', c:0x6b7488,em:0x3a4a6a,emi:.45,valor:4, vida:4, metal:.7,formas:['bloque','faceta']},
+  cuarzo:   {nombre:'Cuarzo Azul',   c:0x4fc3ff,em:0x2a9cff,emi:.70,valor:8, vida:5, formas:['punta','racimo','prisma']},
+  ambar:    {nombre:'Ámbar Dorado',  c:0xffb52e,em:0xff8a00,emi:.65,valor:14,vida:6, formas:['faceta','bipir','bloque']},
+  amatista: {nombre:'Amatista',      c:0xb36bff,em:0x8a3dff,emi:.75,valor:22,vida:8, formas:['racimo','punta','bipir']},
+  esmeralda:{nombre:'Esmeralda',     c:0x2fe08a,em:0x10b060,emi:.80,valor:35,vida:10,formas:['prisma','bipir','racimo']}
+};
+const TIPOS=MINERALES;   // alias por compatibilidad con la versión anterior
+// PICOS: precio · dano = daño por golpe · extra = piezas extra al romper un depósito
+const PICOS={
+  basico:   {nombre:'Pico Básico',    precio:40, dano:1,  extra:0,col:0xb8b8c0,mango:0x8a5a34},
+  reforzado:{nombre:'Pico Reforzado', precio:160,dano:2,  extra:1,col:0x4fc3ff,mango:0x6e4426},
+  pesado:   {nombre:'Pico Pesado',    precio:420,dano:3.5,extra:1,col:0xffb23e,mango:0x3a2a1a,escala:1.25}
+};
+// MOCHILAS: precio · cap = capacidad en unidades de peso (chico=1, mediano=2, grande=3) · tam = medidas del modelo en la espalda
+const MOCHILAS={
+  pequena:{nombre:'Mochila Pequeña',precio:30, cap:10,col:0x8a5a34,tam:[.30,.38,.15]},
+  mediana:{nombre:'Mochila Mediana',precio:140,cap:22,col:0x2f8a4a,tam:[.38,.52,.20]},
+  grande: {nombre:'Mochila Grande', precio:360,cap:40,col:0xe0661a,tam:[.46,.68,.26]}
+};
+const PICOS_ORD=Object.keys(PICOS),MOCHILAS_ORD=Object.keys(MOCHILAS);
+const hex=c=>'#'+c.toString(16).padStart(6,'0');
+
+// Estado del jugador (se reinicia en reiniciarEconomia al empezar)
+Object.assign(Jugador,{monedas:0,bolsa:[],picos:{},mochilas:{},picoEq:null,mochilaEq:null});
+let bolsaV=0,flashMon=0,llenaFlash=0,avisoT=0,avisoV='',avisoC='#fff6dc';
+const capMax=()=>Jugador.mochilaEq?MOCHILAS[Jugador.mochilaEq].cap:ECO.capBase;
+const pesoMochila=()=>Jugador.bolsa.reduce((s,p)=>s+TAMANOS[p.tam].peso,0);
+const valorPieza=p=>Math.round(MINERALES[p.tipo].valor*TAMANOS[p.tam].mult);
+const valorBolsa=()=>Jugador.bolsa.reduce((s,p)=>s+valorPieza(p),0);
+function elegirTam(){   // tirada de tamaño según TAMANOS[].prob
+  let tot=0;for(const k in TAMANOS)tot+=TAMANOS[k].prob;
+  let r=Math.random()*tot;for(const k in TAMANOS){if((r-=TAMANOS[k].prob)<=0)return k}
+  return 'chico';
+}
+function aviso(txt,col){avisoV=txt;avisoC=col||'#fff6dc';avisoT=2.6;const a=$('aviso');a.textContent=txt;a.style.color=avisoC;a.style.opacity=1}
+let _ac=null;
+function sonido(f,d,tipo){try{_ac=_ac||new(window.AudioContext||window.webkitAudioContext)();const o=_ac.createOscillator(),g=_ac.createGain();o.type=tipo||'triangle';o.frequency.value=f;g.gain.setValueAtTime(.07,_ac.currentTime);g.gain.exponentialRampToValueAtTime(.001,_ac.currentTime+d);o.connect(g);g.connect(_ac.destination);o.start();o.stop(_ac.currentTime+d)}catch(e){}}
+function haptico(i,f,ms){const h=vr[i];if(h&&h.pad&&h.pad.hapticActuators&&h.pad.hapticActuators[0])h.pad.hapticActuators[0].pulse(f,ms)}
+
+/* ---------- 5.3 FORMAS Y DEPÓSITOS (NODOS MINABLES) ---------- */
+const GEO={
+  punta:new THREE.ConeGeometry(.3,1.1,6),            // cristal puntiagudo
+  prisma:new THREE.CylinderGeometry(.14,.22,1,6),    // prisma hexagonal
+  bipir:new THREE.OctahedronGeometry(.5,0),          // bipirámide
+  faceta:new THREE.IcosahedronGeometry(.5,0),        // fragmento facetado
+  bloque:new THREE.DodecahedronGeometry(.5,0),       // pepita / bloque
+  roca:new THREE.DodecahedronGeometry(1,0)           // base rocosa del depósito
+};
+const matMin={};
+for(const k in MINERALES){const M=MINERALES[k];matMin[k]=new THREE.MeshStandardMaterial({color:M.c,emissive:M.em,emissiveIntensity:M.emi,roughness:.3,metalness:M.metal||.15,flatShading:true})}
+function forma(id,mt){   // silueta de ~1 m centrada en el origen
+  const g=new THREE.Group();
+  const add=(geo,x,y,z,sx,sy,sz,rx,rz)=>{const k=new THREE.Mesh(geo,mt);k.position.set(x,y,z);k.scale.set(sx,sy,sz);k.rotation.set(rx||0,0,rz||0);g.add(k)};
+  if(id==='punta')add(GEO.punta,0,0,0,1,1,1);
+  else if(id==='prisma'){add(GEO.prisma,0,-.1,0,1,.8,1);add(GEO.punta,0,.53,0,.73,.41,.73)}
+  else if(id==='racimo'){add(GEO.punta,0,0,0,.9,.95,.9);add(GEO.punta,.3,-.12,.08,.65,.65,.65,0,-.45);add(GEO.punta,-.28,-.18,-.1,.6,.6,.6,.2,.5);add(GEO.punta,.04,-.22,.3,.5,.5,.5,.6,0)}
+  else if(id==='bipir')add(GEO.bipir,0,0,0,.8,1.7,.8);
+  else if(id==='faceta')add(GEO.faceta,0,0,0,1,.9,1);
+  else add(GEO.bloque,0,0,0,1.1,.8,.9);
+  return g;
+}
+const nodos=[];
+function nodo(x,y,z,tipo,esc=1){   // y = altura del suelo donde se apoya el depósito
+  const M=MINERALES[tipo],g=new THREE.Group(),mt=matMin[tipo].clone();
+  const roca=new THREE.Mesh(GEO.roca,matS(0x2c2a33));roca.scale.set(.8,.42,.72);roca.position.y=.22;g.add(roca);
+  const n=3+Math.floor(Math.random()*2);
+  for(let i=0;i<n;i++){
+    const a=i/n*6.283+Math.random()*.5,rr=i?.3+Math.random()*.22:0,s=i?.55+Math.random()*.3:.95+Math.random()*.25;
+    const f=forma(M.formas[i%M.formas.length],mt);f.scale.setScalar(s);
+    f.position.set(Math.cos(a)*rr,.45+s*.32,Math.sin(a)*rr);
+    f.rotation.set((Math.random()-.5)*.5,Math.random()*6.3,(Math.random()-.5)*.5);g.add(f);
+  }
+  g.position.set(x,y,z);g.scale.setScalar(esc);scene.add(g);
+  nodos.push({g,tipo,vida:M.vida,max:M.vida,cool:0,resp:0,mt,esc,px:x,py:y,pz:z,cen:new V(x,y+.75*esc,z),rad:.95*esc,sac:0,flash:0});
+}
+// Reparto de depósitos en la cueva (x, y suelo, z, mineral, escala). Repisas en y -5.25.
+[[-10,-8,-24,'hierro'],[9,-8,-38,'cuarzo'],[-22,-8,-38,'hierro'],[36,-8,-24,'hierro',1.1],
+ [-35,-8,-38,'ambar'],[22,-8,-23.5,'cuarzo'],[-33,-5.25,-31,'amatista'],[33,-5.25,-31,'esmeralda',1.15],
+ [-5,-8,-30,'cuarzo'],[6,-8,-36,'ambar'],[16,-8,-32,'hierro'],[-18,-8,-31,'amatista'],[29,-8,-36,'amatista'],
+ [-27.5,-8,16,'hierro'],[-25,-8,-4,'cuarzo'],[-26.5,-8,-16,'ambar']]
+  .forEach(a=>nodo(...a));
+
+// Golpe a un depósito (mano = índice de mano en VR, o -1)
+function golpearNodo(n,dano,mano){
+  if(n.cool>0)return false;
+  n.cool=.32;n.vida-=dano;n.sac=.25;n.flash=1;barraN=n;barraT=2.2;
+  chispas(n.cen,MINERALES[n.tipo].c,10);sonido(170+Math.random()*70,.07,'square');
+  if(mano>=0)haptico(mano,.7,45);
+  if(navigator.vibrate)navigator.vibrate(18);
+  if(n.vida<=0)romperNodo(n);
+  return true;
+}
+function romperNodo(n){
+  n.g.visible=false;n.resp=ECO.respawnNodo;
+  const pk=Jugador.picoEq?PICOS[Jugador.picoEq]:null,[a,b]=ECO.piezasPorNodo;
+  const cant=a+Math.floor(Math.random()*(b-a+1))+(pk?pk.extra:0);
+  for(let i=0;i<cant;i++){
+    const ang=Math.random()*6.283,sp=1.4+Math.random()*1.8;
+    crearPieza(n.tipo,elegirTam(),new V(n.cen.x+Math.cos(ang)*.3,n.cen.y,n.cen.z+Math.sin(ang)*.3),new V(Math.cos(ang)*sp,3+Math.random()*2.5,Math.sin(ang)*sp));
+  }
+  chispas(n.cen,MINERALES[n.tipo].c,28);sonido(100,.2,'sawtooth');
+  Bus.emit('romper',{tipo:n.tipo,pos:n.cen,piezas:cant});
+}
+
+/* ---------- 5.4 PIEZAS SUELTAS (fragmentos recogibles) ---------- */
+const piezas=[];
+function crearPieza(tipo,tam,p,v){
+  const M=MINERALES[tipo],T=TAMANOS[tam];
+  const m=forma(M.formas[Math.floor(Math.random()*M.formas.length)],matMin[tipo]);
+  m.scale.setScalar(T.esc);m.rotation.set(Math.random()*6.3,Math.random()*6.3,Math.random()*6.3);
+  m.position.copy(p);scene.add(m);
+  piezas.push({m,tipo,tam,v:v.clone(),r:T.esc*.4,reposo:false,edad:0,mano:-1,nada:0});
+  if(piezas.length>ECO.maxPiezas)borrarPieza(Math.max(0,piezas.findIndex(o=>o.mano<0)));
+}
+function borrarPieza(i){scene.remove(piezas[i].m);piezas.splice(i,1)}
+// Guarda una pieza en la mochila. Si no cabe: aviso, rebote limpio y la pieza no se puede recoger durante 1.6 s.
+function guardarPieza(p){
+  const T=TAMANOS[p.tam],M=MINERALES[p.tipo];
+  if(pesoMochila()+T.peso>capMax()){
+    aviso('¡Mochila llena! '+pesoMochila()+'/'+capMax()+' · mejora tu mochila en la tienda','#ff7070');
+    llenaFlash=1.2;aroRech=.7;mochPulso=1;sonido(110,.18,'sawtooth');
+    const d=p.m.position.clone().sub(Jugador.mochilaEq?mochilaVis.position:pos);d.y=0;if(d.lengthSq()<1e-4)d.set(1,0,0);d.normalize();
+    p.v.copy(d.multiplyScalar(3.2));p.v.y=3.5;p.reposo=false;p.nada=1.6;
+    if(renderer.xr.isPresenting){haptico(0,.5,60);haptico(1,.5,60)}else if(navigator.vibrate)navigator.vibrate([30,30,30]);
+    return false;
+  }
+  Jugador.bolsa.push({tipo:p.tipo,tam:p.tam});Jugador.mineral=Jugador.bolsa.length;bolsaV++;
+  aviso('+ '+M.nombre+' · '+T.nombre.toUpperCase()+' · vale '+valorPieza(p),hex(M.c));
+  sonido(520+T.peso*120,.09);mochPulso=.5;aroBien=.25;
+  Bus.emit('mineral',{tipo:p.tipo,total:Jugador.mineral,pos:p.m.position.clone()});
+  return true;
+}
+// Feedback al recoger: destello esférico del color del mineral + HUD dorado un instante
+const efectos=[],geoEf=new THREE.SphereGeometry(.3,12,8);let flashHud=0;
+Bus.on('mineral',d=>{
+  flashHud=.9;
+  const m=new THREE.Mesh(geoEf,new THREE.MeshBasicMaterial({color:MINERALES[d.tipo].c,transparent:true,fog:false}));
+  m.position.copy(d.pos);scene.add(m);efectos.push({m,t:0});
+});
+// Chispas / partículas
+const chis=[],geoCh=new THREE.BoxGeometry(.05,.05,.05);
+function chispas(p,c,n){
+  for(let i=0;i<n;i++){
+    const m=new THREE.Mesh(geoCh,matB(i%3?c:0xffffff));m.position.copy(p);
+    const a=Math.random()*6.283,s=1.5+Math.random()*3.2;
+    chis.push({m,v:new V(Math.cos(a)*s,1.5+Math.random()*3.5,Math.sin(a)*s),t:0});scene.add(m);
+  }
+  while(chis.length>150)scene.remove(chis.shift().m);
+}
+function actualizarChispas(dt){
+  for(let i=chis.length-1;i>=0;i--){
+    const c=chis[i];c.t+=dt;c.v.y-=12*dt;c.m.position.addScaledVector(c.v,dt);c.m.scale.setScalar(Math.max(.01,1-c.t/.7));
+    if(c.t>.7){scene.remove(c.m);chis.splice(i,1)}
+  }
+}
+// Barra de progreso de rotura (sobre el último depósito golpeado)
+const barraBg=new THREE.Sprite(new THREE.SpriteMaterial({color:0x111111,depthTest:false,fog:false,transparent:true,opacity:.85}));
+const barraFg=new THREE.Sprite(new THREE.SpriteMaterial({color:0x44dd66,depthTest:false,fog:false}));
+[barraBg,barraFg].forEach((s,i)=>{s.center.set(0,.5);s.renderOrder=11+i;s.visible=false;scene.add(s)});
+let barraN=null,barraT=0;
+function actualizarBarra(dt){
+  barraT-=dt;
+  if(barraT<=0||!barraN||!barraN.g.visible){barraBg.visible=barraFg.visible=false;return}
+  const W=1.1,k=Math.max(0,barraN.vida/barraN.max),e=cam.matrixWorld.elements,n=barraN;
+  const bx=n.cen.x-e[0]*W/2,by=n.cen.y+n.rad*1.15-e[1]*W/2,bz=n.cen.z-e[2]*W/2;
+  barraBg.position.set(bx,by,bz);barraFg.position.set(bx+e[0]*.03,by+e[1]*.03,bz+e[2]*.03);
+  barraBg.scale.set(W,.14,1);barraFg.scale.set(Math.max(.001,(W-.06)*k),.08,1);
+  barraFg.material.color.setHSL(.33*k,.85,.5);barraBg.visible=barraFg.visible=true;
+}
+
+/* ---------- 5.5 PICO Y MOCHILA VISIBLES ---------- */
+function modeloPico(k){
+  const P=PICOS[k],sc=P.escala||1,g=new THREE.Group();
+  const mango=new THREE.Mesh(new THREE.CylinderGeometry(.035,.045,.85,8),mat(P.mango));mango.position.y=.425;g.add(mango);
+  const cab=new THREE.Mesh(new THREE.BoxGeometry(.56,.07,.08),mat(P.col));cab.position.y=.87;g.add(cab);
+  [-1,1].forEach(s=>{const p=new THREE.Mesh(new THREE.ConeGeometry(.055,.2,6),mat(P.col));p.rotation.z=-s*Math.PI/2;p.position.set(s*.38,.87,0);g.add(p)});
+  g.scale.setScalar(sc);g.position.y=-.15;
+  return g;
+}
+function modeloMochila(k){   // abierta por arriba · +z = bolsillo exterior · -z = correas (toca la espalda)
+  const M=MOCHILAS[k],S=M.tam,g=new THREE.Group(),t=.03,osc=new THREE.Color(M.col).multiplyScalar(.6).getHex(),cm=mat(M.col),co=mat(osc),cc=mat(0x2a1c10);
+  const add=(w,h,d,x,y,z,m)=>{const b=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),m||cm);b.position.set(x,y,z);g.add(b);return b};
+  add(S[0],t,S[2],0,-S[1]/2+t/2,0);                                                        // fondo
+  add(S[0],S[1],t,0,0,-S[2]/2+t/2);add(S[0],S[1],t,0,0,S[2]/2-t/2);                        // espalda y frente
+  add(t,S[1],S[2],-S[0]/2+t/2,0,0);add(t,S[1],S[2],S[0]/2-t/2,0,0);                        // laterales
+  add(S[0]-2*t,.02,S[2]-2*t,0,-S[1]/2+t+.01,0,matInt);                                     // interior oscuro
+  add(S[0]+.02,.03,.04,0,S[1]/2,S[2]/2-.01,co);add(S[0]+.02,.03,.04,0,S[1]/2,-S[2]/2+.01,co);   // labio de la boca
+  add(.04,.03,S[2]+.02,S[0]/2-.01,S[1]/2,0,co);add(.04,.03,S[2]+.02,-S[0]/2+.01,S[1]/2,0,co);
+  add(S[0]*.8,S[1]*.35,S[2]*.55,0,-S[1]*.18,S[2]*.5+.01,co);                                // bolsillo exterior
+  [-1,1].forEach(sg=>add(.05,S[1]*.95,.03,sg*S[0]*.28,0,-S[2]/2-.01,cc));                   // correas
+  add(.16,.045,.045,0,S[1]/2+.03,-S[2]/2,cc);                                               // asa para agarrarla
+  if(k!=='pequena')[-1,1].forEach(sg=>add(S[2]*.5,S[1]*.45,S[2]*.8,sg*(S[0]/2+S[2]*.25-.01),-S[1]*.15,0,co));
+  if(k==='grande'){const r=new THREE.Mesh(new THREE.CylinderGeometry(.09,.09,S[0]+.12,10),mat(0xd9c28a));r.rotation.z=Math.PI/2;r.position.set(0,S[1]/2+.09,0);g.add(r)}
+  return g;
+}
+const picoVis=new THREE.Group(),picoIn=new THREE.Group(),picoPunta=new THREE.Object3D();
+picoVis.add(picoIn);picoVis.visible=false;scene.add(picoVis);
+let picoMano=-1,picoSw=0,picoOk=false,picoV=0;const picoPrev=new V();
+/* Pico físico: 'cae' (en el aire) · 'reposo' (en el suelo, es un sólido sobre el que puedes pararte) · en la mano (picoMano>=0) */
+const picoProxy=new THREE.Object3D();picoProxy.aabb=new THREE.Box3();
+let picoEst='cae',picoYaw=0;
+const picoPc=new V(),picoQ=new THREE.Quaternion(),picoVel=new V(),picoHV=new V();let picoHP=null;
+const PICO_R=.13,_pe=new THREE.Euler(0,0,0,'YXZ'),_qa=new THREE.Quaternion(),_vc=new V(),_v2=new V();
+const comPico=()=>.3*((Jugador.picoEq&&PICOS[Jugador.picoEq].escala)||1);   // centro de masa a lo largo del mango
+function proxyOn(){if(solids.indexOf(picoProxy)<0)solids.push(picoProxy)}
+function proxyOff(){const i=solids.indexOf(picoProxy);if(i>=0)solids.splice(i,1)}
+function ponerPico(){_vc.set(0,comPico(),0).applyQuaternion(picoQ);picoVis.quaternion.copy(picoQ);picoVis.position.copy(picoPc).sub(_vc)}
+const guiaYaw=v=>Math.round(Math.atan2(v.x,v.z)/(Math.PI/2))*(Math.PI/2);
+// Suelta el pico en el mundo, frente al jugador (al comprarlo o equiparlo), con caída y colisión
+function dejarCaerPico(){
+  if(!Jugador.picoEq)return;
+  proxyOff();picoMano=-1;picoEst='cae';picoVel.set(0,0,0);picoHP=null;
+  if(renderer.xr.isPresenting){
+    const c=cabeza();cam.getWorldDirection(_d);_d.y=0;if(_d.lengthSq()<.01)_d.set(0,0,-1);_d.normalize();
+    picoPc.set(c.x+_d.x*.75,c.y-.2,c.z+_d.z*.75);picoVel.set(_d.x*1.2,1.2,_d.z*1.2);
+    picoYaw=guiaYaw(_d);picoQ.setFromEuler(_pe.set(0,Math.atan2(_d.x,_d.z),.5,'YXZ'));
+    resolver(picoPc,PICO_R,()=>{});
+    ponerPico();
+  }
+  picoVis.visible=true;
+}
+function visPico(){
+  while(picoIn.children.length)picoIn.remove(picoIn.children[0]);
+  picoOk=false;picoMano=-1;proxyOff();
+  if(!Jugador.picoEq){picoVis.visible=false;return}
+  picoIn.add(modeloPico(Jugador.picoEq));
+  picoPunta.position.set(0,.87*(PICOS[Jugador.picoEq].escala||1)-.15,0);picoIn.add(picoPunta);
+  picoVis.visible=true;dejarCaerPico();
+}
+const mochilaVis=new THREE.Group();scene.add(mochilaVis);mochilaVis.visible=false;
+const cuerpoVis=new THREE.Mesh(new THREE.CylinderGeometry(.2,.17,.8,10),mat(0x2fa8a0));cuerpoVis.visible=false;scene.add(cuerpoVis);
+let rumbo=0,vistaTrasera=false;const Espalda=new V(),_d=new V();
+/* ---------- MOCHILA FÍSICA (estilo Animal Company) ----------
+   Estados: 'espalda' (puesta) · 'mano' (la llevas) · 'cae' (en el aire, con colisión) · 'reposo' (en el suelo, sólida y recogible).
+   Los minerales guardados NO son cuerpos físicos: viven en Jugador.bolsa y se dibujan anclados en ranuras fijas dentro de la mochila. */
+const matInt=mat(0x1b140e),matAro=new THREE.MeshBasicMaterial({color:0x9cff9c,transparent:true,opacity:0,fog:false,depthWrite:false});
+const mochilaIn=new THREE.Group(),mochilaItems=new THREE.Group(),aro=new THREE.Group();
+mochilaVis.add(mochilaIn,mochilaItems,aro);
+const mochProxy=new THREE.Object3D();mochProxy.aabb=new THREE.Box3();
+let mochEst='espalda',mochMano=-1,mochYaw=0,mochPulso=0,aroT=0,aroRech=0,aroBien=0,mochEmpTm=.1,mochSlotKey='',mochZona=false,mochHP=null;
+const mochPc=new V(),mochQ=new THREE.Quaternion(),mochVel=new V(),mochHV=new V(),mochArriba=new V(0,1,0);
+const _zh=new V(),_bl=new V(),_bx=new THREE.Box3(),_qPi=new THREE.Quaternion().setFromAxisAngle(new V(0,1,0),Math.PI);
+function mochProxyOn(){if(solids.indexOf(mochProxy)<0)solids.push(mochProxy)}
+function mochProxyOff(){const i=solids.indexOf(mochProxy);if(i>=0)solids.splice(i,1)}
+const lugarMoch=()=>({espalda:'en tu espalda',mano:'en tu mano',cae:'cayendo',reposo:'en el suelo'}[mochEst]);
+function crearAro(S){   // marco luminoso en la boca: se enciende al acercar un mineral
+  while(aro.children.length)aro.remove(aro.children[0]);
+  const t=.035,y=S[1]/2+.02;
+  [[S[0],.02,t,0,y,S[2]/2-.015],[S[0],.02,t,0,y,-S[2]/2+.015],[t,.02,S[2],S[0]/2-.015,y,0],[t,.02,S[2],-S[0]/2+.015,y,0]]
+    .forEach(([w,h,d,x,yy,z])=>{const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),matAro);m.position.set(x,yy,z);aro.add(m)});
+}
+function reconstruirItems(){   // minerales guardados: ranuras fijas dentro de la mochila (sin física, no vibran ni se salen)
+  mochilaItems.clear();
+  const k=Jugador.mochilaEq;mochSlotKey=bolsaV+'|'+k+'|'+Jugador.bolsa.length;if(!k)return;
+  const S=MOCHILAS[k].tam,paso=.11,nx=Math.max(1,Math.floor((S[0]-.08)/paso)),nz=Math.max(1,Math.floor((S[2]-.08)/paso)),per=nx*nz;
+  Jugador.bolsa.forEach((it,i)=>{
+    const L=Math.floor(i/per),c=i%per,cx=c%nx,cz=Math.floor(c/nx),sz=[.075,.1,.13][TAMANOS[it.tam].peso-1];
+    const mm=new THREE.Mesh(GEO.faceta,matMin[it.tipo]);
+    mm.scale.set(sz*1.2,sz*1.1,sz*1.2);
+    mm.position.set((cx-(nx-1)/2)*paso,Math.min(-S[1]/2+.07+L*.085,S[1]/2-.015),(cz-(nz-1)/2)*paso);
+    mm.rotation.set(i*1.7,i*2.3,i*.9);mochilaItems.add(mm);
+  });
+}
+function visMochila(){   // compra / equipa: la mochila queda puesta en la espalda
+  while(mochilaIn.children.length)mochilaIn.remove(mochilaIn.children[0]);
+  while(aro.children.length)aro.remove(aro.children[0]);
+  mochMano=-1;mochProxyOff();mochEst='espalda';mochSlotKey='';mochilaVis.scale.set(1,1,1);mochilaItems.clear();
+  if(!Jugador.mochilaEq){mochilaVis.visible=false;return}
+  mochilaIn.add(modeloMochila(Jugador.mochilaEq));crearAro(MOCHILAS[Jugador.mochilaEq].tam);
+  mochilaVis.visible=true;mochPulso=.8;reconstruirItems();
+}
+function actualizarMochilaVis(){   // calcula la espalda del jugador; la mochila solo se pega ahí cuando está puesta
+  const xr=renderer.xr.isPresenting;let cp,obj;
+  if(xr){cp=cabeza();cam.getWorldDirection(_d);_d.y=0;obj=_d.lengthSq()>.04?Math.atan2(-_d.x,-_d.z):rumbo}
+  else{cp=new V(pos.x,pos.y+.6,pos.z);obj=yaw}
+  let da=obj-rumbo;da=Math.atan2(Math.sin(da),Math.cos(da));rumbo+=da*(xr?.3:1);
+  Espalda.set(cp.x+Math.sin(rumbo)*.24,cp.y-.42,cp.z+Math.cos(rumbo)*.24);
+  if(mochEst==='espalda'||!xr){mochilaVis.position.copy(Espalda);mochilaVis.rotation.set(0,rumbo,0)}
+  cuerpoVis.visible=vistaTrasera&&!xr;cuerpoVis.position.set(cp.x,cp.y-.4,cp.z);
+}
+// ¿Está el punto en la boca de la mochila (o justo encima)? alto = cuánto por encima del borde, ex = holgura lateral
+function enBoca(p3,alto,ex){
+  if(!Jugador.mochilaEq||mochArriba.y<-.2)return false;
+  const S=MOCHILAS[Jugador.mochilaEq].tam;mochilaVis.worldToLocal(_bl.copy(p3));
+  return Math.abs(_bl.x)<S[0]/2+ex&&Math.abs(_bl.z)<S[2]/2+ex&&_bl.y>S[1]/2-.2&&_bl.y<S[1]/2+alto;
+}
+function equiparEspalda(){
+  mochMano=-1;mochZona=false;mochEst='espalda';mochProxyOff();mochPulso=1;aroBien=.5;
+  sonido(440,.08);setTimeout(()=>sonido(660,.1),80);haptico(0,.4,40);haptico(1,.4,40);
+  aviso('Mochila puesta en tu espalda · '+pesoMochila()+'/'+capMax(),'#7ff0e0');
+}
+function tomarMochila(i){
+  mochMano=i;mochEst='mano';mochProxyOff();manos[i].ventana=0;mochHP=null;mochHV.set(0,0,0);mochZona=false;mochEmpTm=.1;
+  haptico(i,.5,35);sonido(300,.07);aviso('Mochila en tu mano · suéltala junto a tu espalda para ponértela','#7ff0e0');
+}
+function sacarUno(S){   // un mineral sale por la boca y recupera su física normal
+  const it=Jugador.bolsa.pop();if(!it)return;
+  Jugador.mineral=Jugador.bolsa.length;bolsaV++;
+  _vc.set(0,S[1]/2+.16,0);mochilaVis.localToWorld(_vc);
+  _v2.copy(mochArriba).multiplyScalar(1.4).addScaledVector(mochHV,.5).clampLength(0,7);
+  crearPieza(it.tipo,it.tam,_vc.clone(),_v2.clone());
+  const np=piezas[piezas.length-1];if(np)np.sinBolsa=1.5;   // no se vuelve a guardar sola al salir
+  sonido(260+Math.random()*60,.06);if(mochMano>=0)haptico(mochMano,.35,25);
+}
+function actualizarMochila(dt){
+  const k=Jugador.mochilaEq;if(!k)return;
+  const S=MOCHILAS[k].tam,xr=renderer.xr.isPresenting;
+  mochPulso=Math.max(0,mochPulso-dt*3);aroT=Math.max(0,aroT-dt);aroRech=Math.max(0,aroRech-dt);aroBien=Math.max(0,aroBien-dt);
+  if(xr){
+    _zh.set(Espalda.x,Espalda.y+.3,Espalda.z);   // zona "detrás del hombro"
+    // 1) Soltar: junto a la espalda se pone; en cualquier otro lugar cae con colisión
+    if(mochMano>=0){
+      const i=mochMano,m=manos[i],zona=m.mano.position.distanceTo(_zh)<.45;
+      if(zona&&!mochZona)haptico(i,.25,20);
+      mochZona=zona;if(zona)aroBien=.15;
+      if(!vr[i].pad||!m.apretado||!m.mano.visible){
+        if(zona&&vr[i].pad)equiparEspalda();
+        else{
+          mochPc.copy(mochilaVis.position);mochQ.copy(mochilaVis.quaternion);
+          _vc.set(0,0,1).applyQuaternion(mochQ);mochYaw=guiaYaw(_vc);
+          mochVel.copy(mochHV).clampLength(0,7);mochMano=-1;mochEst='cae';mochZona=false;mochHP=null;haptico(i,.3,25);
+        }
+      }
+    }
+    // 2) Agarrar: desde la espalda (mano detrás del hombro) o desde el suelo/aire cerca de la mochila
+    if(mochMano<0){
+      for(const h of vr){
+        if(!h.pad)continue;const m=manos[h.i];
+        if(!m.ventana||!m.apretado||!m.mano.visible||sosteniendo(h.i)||picoMano===h.i)continue;
+        const w=puntoAgarre(m);let ok;
+        if(mochEst==='espalda')ok=w.distanceTo(_zh)<.42;
+        else if(mochEst==='reposo'){_bx.copy(mochProxy.aabb).expandByScalar(.22);ok=_bx.containsPoint(w)}
+        else ok=w.distanceTo(mochilaVis.position)<.5;
+        if(ok){tomarMochila(h.i);break}
+      }
+    }
+    if(mochMano>=0){
+      // 3) En la mano: sigue la orientación del control (asa arriba-atrás de la mochila en tu puño)
+      const m=manos[mochMano];
+      vr[mochMano].ctl.getWorldQuaternion(_q1);mochQ.copy(_q1).multiply(_qPi);
+      mochilaVis.quaternion.copy(mochQ);
+      _vc.set(0,-(S[1]/2-.05),S[2]/2).applyQuaternion(mochQ);
+      mochilaVis.position.copy(m.mano.position).add(_vc);
+      if(mochHP){_v2.copy(m.mano.position).sub(mochHP).divideScalar(dt);mochHV.lerp(_v2,.4)}else mochHP=new V();
+      mochHP.copy(m.mano.position);
+    }else if(mochEst==='cae'){
+      // 4) Caída con colisión; al apoyarse en una superficie plana se endereza y queda como sólido recogible
+      mochVel.y-=12*dt;
+      _qa.setFromEuler(_pe.set(0,mochYaw,0,'YXZ'));mochQ.slerp(_qa,1-Math.exp(-8*dt));
+      const R=Math.min(.28,Math.max(.15,S[1]*.4)),n=Math.ceil(mochVel.length()*dt/.08)||1;let suelo=null;
+      for(let j=0;j<n&&!suelo;j++){
+        mochPc.addScaledVector(mochVel,dt/n);
+        resolver(mochPc,R,(nn,sl)=>{
+          const vn=mochVel.dot(nn);
+          if(nn.y>.9)suelo=sl;
+          else if(vn<0){mochVel.addScaledVector(nn,-vn*1.3);mochVel.x*=.8;mochVel.z*=.8}
+        });
+      }
+      mochilaVis.position.copy(mochPc);mochilaVis.quaternion.copy(mochQ);
+      if(suelo){
+        mochQ.copy(_qa);mochilaVis.quaternion.copy(mochQ);mochilaVis.scale.set(1,1,1);mochilaVis.updateMatrixWorld(true);
+        const bx=new THREE.Box3().setFromObject(mochilaIn),dy=suelo.aabb.max.y-bx.min.y;
+        mochPc.y+=dy;mochilaVis.position.y+=dy;bx.translate(_vc.set(0,dy,0));
+        mochProxy.aabb.copy(bx);mochProxy.aabb.max.y+=.01;mochProxyOn();
+        mochEst='reposo';mochVel.set(0,0,0);sonido(150,.08,'square');
+      }else if(mochPc.y<-30)equiparEspalda();
+    }
+  }
+  mochilaVis.updateMatrixWorld(true);
+  mochArriba.set(0,1,0).applyQuaternion(mochilaVis.quaternion);   // 'up' de la boca en el mundo
+  // 5) Vaciar uno por uno solo si la llevas en la mano y está boca abajo
+  if(xr&&mochMano>=0&&Jugador.bolsa.length&&mochArriba.y<CFG.mochUmbral){
+    mochEmpTm-=dt;if(mochEmpTm<=0){mochEmpTm=CFG.mochIntervalo;sacarUno(S)}
+  }else mochEmpTm=.1;
+  // 6) Aspecto: ranuras de minerales, aro de la boca y rebote al rechazar
+  if(mochSlotKey!==bolsaV+'|'+k+'|'+Jugador.bolsa.length)reconstruirItems();
+  let col=0x9cff9c,op=mochEst==='espalda'?0:.3;
+  if(aroT>0)op=Math.max(op,.85);
+  if(aroBien>0){col=0x7fe0ff;op=.95}
+  if(aroRech>0){col=0xff6060;op=1}
+  op*=.8+.2*Math.sin(performance.now()/110);
+  matAro.opacity+=(op-matAro.opacity)*Math.min(1,dt*14);matAro.color.setHex(col);aro.visible=matAro.opacity>.03;
+  mochilaVis.scale.set(1+.1*mochPulso,1-.14*mochPulso,1+.1*mochPulso);
+}
+const qOff=new THREE.Quaternion().setFromEuler(new THREE.Euler(-1.2,0,0)),_q1=new THREE.Quaternion(),_q2=new THREE.Quaternion(),_e1=new THREE.Euler(),_hp=new V();
+function actualizarPico(dt){
+  if(!Jugador.picoEq)return;
+  if(renderer.xr.isPresenting){
+    picoVis.updateMatrixWorld(true);
+    // 1) Soltar: al aflojar gatillo/grip el pico queda libre, conserva la velocidad de la mano y cae
+    if(picoMano>=0){
+      const i=picoMano,m=manos[i];
+      if(!vr[i].pad||!m.apretado||!m.mano.visible){
+        picoMano=-1;picoEst='cae';
+        _vc.set(0,comPico(),0).applyQuaternion(picoVis.quaternion);picoPc.copy(picoVis.position).add(_vc);picoQ.copy(picoVis.quaternion);
+        _vc.set(0,0,-1).applyQuaternion(picoQ);picoYaw=guiaYaw(_vc);
+        picoVel.copy(picoHV).clampLength(0,7);picoHP=null;haptico(i,.3,25);
+      }
+    }
+    // 2) Agarrar con gatillo/grip cuando la mano está cerca del mango o la cabeza
+    if(picoMano<0){
+      const esc=(PICOS[Jugador.picoEq].escala)||1;
+      for(const h of vr){
+        if(!h.pad)continue;const m=manos[h.i];
+        if(!m.ventana||!m.apretado||!m.mano.visible||sosteniendo(h.i))continue;
+        const w=puntoAgarre(m).clone();let cerca=false;
+        for(const y of[0,.3,.6]){_vc.set(0,y*esc,0);picoVis.localToWorld(_vc);if(w.distanceTo(_vc)<.32){cerca=true;break}}
+        if(cerca){picoMano=h.i;m.ventana=0;proxyOff();picoHP=null;picoHV.set(0,0,0);haptico(h.i,.4,30);break}
+      }
+    }
+    if(picoMano>=0){
+      // 3) En la mano
+      const m=manos[picoMano];
+      if(picoHP){_v2.copy(m.mano.position).sub(picoHP).divideScalar(dt);picoHV.lerp(_v2,.4)}else picoHP=new V();
+      picoHP.copy(m.mano.position);
+      vr[picoMano].grip.getWorldQuaternion(_q1);picoVis.quaternion.copy(_q1).multiply(qOff);
+      picoVis.position.copy(m.mano.position);
+    }else if(picoEst==='cae'){
+      // 4) Caída con colisión contra el mapa; al apoyarse en una superficie plana se tumba y pasa a ser sólido
+      picoVel.y-=12*dt;
+      _qa.setFromEuler(_pe.set(-Math.PI/2,picoYaw,0,'YXZ'));
+      picoQ.slerp(_qa,1-Math.exp(-9*dt));
+      const k=Math.ceil(picoVel.length()*dt/.08)||1;let suelo=null;
+      for(let j=0;j<k&&!suelo;j++){
+        picoPc.addScaledVector(picoVel,dt/k);
+        resolver(picoPc,PICO_R,(n,sl)=>{
+          const vn=picoVel.dot(n);
+          if(n.y>.9)suelo=sl;
+          else if(vn<0){picoVel.addScaledVector(n,-vn*1.35);picoVel.x*=.8;picoVel.z*=.8}
+        });
+      }
+      if(suelo){
+        picoQ.copy(_qa);ponerPico();picoVis.updateMatrixWorld(true);
+        const bx=new THREE.Box3().setFromObject(picoIn),dy=suelo.aabb.max.y-bx.min.y;
+        picoPc.y+=dy;ponerPico();bx.translate(_vc.set(0,dy,0));
+        picoProxy.aabb.copy(bx);picoProxy.aabb.max.y+=.015;proxyOn();
+        picoEst='reposo';picoVel.set(0,0,0);
+      }else{ponerPico();if(picoPc.y<-30)dejarCaerPico()}
+    }
+  }else{
+    // Pantalla/ratón: el pico va en la mano derecha; tocar un depósito lo balancea
+    cam.updateMatrixWorld();picoVis.position.set(.5,-.42,-.85);cam.localToWorld(picoVis.position);
+    picoSw=Math.max(0,picoSw-dt);const sw=picoSw>0?Math.sin((1-picoSw/.28)*Math.PI):0;
+    cam.getWorldQuaternion(_q1);picoVis.quaternion.copy(_q1).multiply(_q2.setFromEuler(_e1.set(-1.05-sw*1,0,-.25,'XYZ')));
+  }
+  picoVis.updateMatrixWorld(true);picoPunta.getWorldPosition(_hp);
+  picoV=picoOk&&dt>0?_hp.distanceTo(picoPrev)/dt:0;picoPrev.copy(_hp);picoOk=true;
+}
+
+/* ---------- 5.6 TIENDA (spawn, muro del fondo): PICOS a la derecha del cartel, MOCHILAS a la izquierda ---------- */
+const botones=[];
+function lz2(w,h){const cv=document.createElement('canvas');cv.width=w;cv.height=h;return{cv,cx:cv.getContext('2d'),tx:new THREE.CanvasTexture(cv)}}
+function boton(x,y,z,w,h,d,cara,fn){   // cara = índice de la cara del cubo que lleva el texto (5 = -z, 1 = -x)
+  const L=lz2(256,96),gris=new THREE.MeshBasicMaterial({color:0x2a2a2a}),mats=[gris,gris,gris,gris,gris,gris];
+  mats[cara]=new THREE.MeshBasicMaterial({map:L.tx,fog:false});
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mats);m.position.set(x,y,z);scene.add(m);
+  const b={m,pos:new V(x,y,z),fn,L,cool:0,k:''};botones.push(b);return b;
+}
+function pintarBoton(b,txt,col){
+  const k=txt+col;if(b.k===k)return;b.k=k;const c=b.L.cx;
+  c.fillStyle=col;c.fillRect(0,0,256,96);c.strokeStyle='#fff';c.lineWidth=6;c.strokeRect(3,3,250,90);
+  c.fillStyle='#fff';c.font='bold 38px sans-serif';c.textAlign='center';c.textBaseline='middle';c.fillText(txt,128,50,232);b.L.tx.needsUpdate=true;
+}
+const T1=lz2(768,438),T2=lz2(768,438);
+[[T1,-6],[T2,6]].forEach(([L,x])=>{
+  const p=new THREE.Mesh(new THREE.PlaneGeometry(4.2,2.4),new THREE.MeshBasicMaterial({map:L.tx,fog:false}));
+  p.position.set(x,2.3,38.33);p.rotation.y=Math.PI;scene.add(p);
+});
+const ITEMS=[];   // atajos de teclado: 1-3 picos, 4-6 mochilas (en el Spawn)
+PICOS_ORD.forEach((k,i)=>ITEMS.push({cat:'pico',k,x:-6-(i-1)*1.4}));
+MOCHILAS_ORD.forEach((k,i)=>ITEMS.push({cat:'mochila',k,x:6-(i-1)*1.4}));
+ITEMS.forEach(it=>{it.btn=boton(it.x,1.45,38.27,1.2,.45,.1,5,()=>tienda(it.cat,it.k))});
+function estadoItem(it){   // E equipado · C comprado · P puede comprar · N+falta no alcanza
+  const D=it.cat==='pico'?PICOS:MOCHILAS,own=it.cat==='pico'?Jugador.picos:Jugador.mochilas,eq=it.cat==='pico'?Jugador.picoEq:Jugador.mochilaEq;
+  if(eq===it.k)return 'E';if(own[it.k])return 'C';
+  return Jugador.monedas>=D[it.k].precio?'P':'N'+(D[it.k].precio-Jugador.monedas);
+}
+function pintarPanel(L,titulo,cat){
+  const c=L.cx,W=768,H=438,D=cat==='pico'?PICOS:MOCHILAS;
+  c.fillStyle='#1b2b36';c.fillRect(0,0,W,H);c.fillStyle='#ffb23e';c.fillRect(0,0,W,64);
+  c.fillStyle='#2b1a00';c.font='bold 42px sans-serif';c.textAlign='center';c.textBaseline='middle';c.fillText(titulo,W/2,34);
+  ITEMS.filter(i=>i.cat===cat).forEach((it,i)=>{
+    const I=D[it.k],x=i*256,nm=I.nombre.split(' ');
+    c.fillStyle=hex(I.col);c.fillRect(x+16,80,224,14);
+    c.fillStyle='#fff6dc';c.font='bold 32px sans-serif';c.fillText(nm[0],x+128,128);c.fillText(nm.slice(1).join(' '),x+128,168);
+    c.fillStyle='#bfe9d8';c.font='24px sans-serif';
+    if(cat==='pico'){c.fillText('Daño '+I.dano,x+128,214);c.fillText(I.extra?'+'+I.extra+' pieza extra':'sin bonus',x+128,246)}
+    else{c.fillText('Capacidad '+I.cap,x+128,214);c.font='19px sans-serif';c.fillText('chico 1 · med. 2 · gde. 3',x+128,246)}
+    c.fillStyle='#ffd84a';c.font='bold 36px sans-serif';c.fillText(I.precio+' mon.',x+128,300);
+  });
+  L.tx.needsUpdate=true;
+}
+let tiendaK='';
+function pintarTienda(){
+  const k=ITEMS.map(estadoItem).join('|');if(k===tiendaK)return;tiendaK=k;
+  pintarPanel(T1,'PICOS','pico');pintarPanel(T2,'MOCHILAS','mochila');
+  ITEMS.forEach(it=>{
+    const s=estadoItem(it);
+    if(s[0]==='N')pintarBoton(it.btn,'FALTAN '+s.slice(1),'#9a3030');
+    else if(s==='P')pintarBoton(it.btn,'COMPRAR','#2e9a4a');
+    else if(s==='C')pintarBoton(it.btn,'EQUIPAR','#2a6ac0');
+    else pintarBoton(it.btn,'EQUIPADO ✔','#8a7a2a');
+  });
+}
+function tienda(cat,k){   // compra (si hace falta) y equipa
+  const D=cat==='pico'?PICOS:MOCHILAS,own=cat==='pico'?Jugador.picos:Jugador.mochilas,eq=cat==='pico'?'picoEq':'mochilaEq',I=D[k];
+  if(Jugador[eq]===k){if(cat==='pico'){dejarCaerPico();aviso('Tu pico cae frente a ti','#ffd84a')}else if(mochEst!=='espalda')equiparEspalda();else aviso('Ya llevas equipado: '+I.nombre,'#ffd84a');return}
+  if(!own[k]){
+    if(Jugador.monedas<I.precio){aviso('Te faltan '+(I.precio-Jugador.monedas)+' monedas para '+I.nombre,'#ff7070');sonido(120,.15,'sawtooth');return}
+    Jugador.monedas-=I.precio;own[k]=true;flashMon=1;sonido(700,.1);
+    aviso('Compraste: '+I.nombre+' (−'+I.precio+')','#9cff9c');
+  }else aviso('Equipado: '+I.nombre,'#7ff0e0');
+  Jugador[eq]=k;if(cat==='pico')visPico();else visMochila();
+  Bus.emit('compra',{cat,k});
+}
+function atajoTienda(k){
+  const i='123456'.indexOf(k);if(i<0||k.length!==1)return false;
+  if(zona!=='lobby'){aviso('La tienda está en el Spawn','#ffd84a');return true}
+  tienda(ITEMS[i].cat,ITEMS[i].k);return true;
+}
+
+/* ---------- 5.7 MÁQUINA DE VENTA (spawn, pared este) ---------- */
+// Bandeja de entrada: soltar/lanzar piezas dentro de MAQ.radio las vende. Botón VENDER TODO: vende la mochila entera.
+const MAQ={intake:new V(7.5,1.15,34.5),radio:.8};
+box(8.6,1.6,34.5,1.6,3.2,2.4,0x35506e);                                   // cuerpo (sólido)
+box(7.5,.9,34.5,.7,.08,1.1,0xffd84a);                                      // bandeja (sólida: las piezas se posan en ella)
+deco(7.2,1.0,34.5,.08,.2,1.1,0xffd84a);deco(7.5,1.0,33.97,.7,.2,.08,0xffd84a);deco(7.5,1.0,35.03,.7,.2,.08,0xffd84a);
+deco(7.78,.4,34.5,.04,.6,2.2,0x223344);                                    // panel inferior
+deco(7,.02,34.5,1.8,.04,2.8,0xffd84a);                                      // franja amarilla en el suelo
+cartelMundo('$ VENDER MINERALES','#b8860b',9.35,4.6,34.5,4.2,.9,-Math.PI/2);
+const luzMaq=new THREE.Mesh(new THREE.BoxGeometry(.5,.2,.5),new THREE.MeshBasicMaterial({color:0x2a6a3a}));luzMaq.position.set(8.6,3.3,34.5);scene.add(luzMaq);
+const LM=lz2(512,384),vta={modo:'idle',t:0,acum:{},total:0,clave:''};
+const pantMaq=new THREE.Mesh(new THREE.PlaneGeometry(1.5,1.1),new THREE.MeshBasicMaterial({map:LM.tx,fog:false}));
+pantMaq.position.set(7.78,2.45,34.5);pantMaq.rotation.y=-Math.PI/2;scene.add(pantMaq);
+function pintarMaquina(){
+  const c=LM.cx;c.fillStyle='#07201a';c.fillRect(0,0,512,384);c.strokeStyle='#38d68a';c.lineWidth=6;c.strokeRect(4,4,504,376);c.textBaseline='middle';
+  if(vta.modo==='venta'){
+    c.textAlign='center';c.fillStyle='#ffd84a';c.font='bold 36px sans-serif';c.fillText('¡VENDIDO!',256,34);
+    const L=Object.values(vta.acum).sort((a,b)=>b.v-a.v);
+    L.slice(0,6).forEach((a,i)=>{
+      const y=82+i*36,M=MINERALES[a.tipo];
+      c.fillStyle=hex(M.c);c.fillRect(22,y-12,24,24);
+      c.textAlign='left';c.fillStyle='#fff6dc';c.font='bold 23px sans-serif';c.fillText(M.nombre+' '+TAMANOS[a.tam].nombre+' ×'+a.n,56,y,330);
+      c.textAlign='right';c.fillStyle='#9cff9c';c.fillText('+'+a.v,490,y);
+    });
+    if(L.length>6){c.textAlign='center';c.fillStyle='#bfe9d8';c.font='20px sans-serif';c.fillText('… y '+(L.length-6)+' más',256,304)}
+    c.textAlign='center';c.fillStyle='#ffd84a';c.font='bold 38px sans-serif';c.fillText('TOTAL +'+vta.total+' mon.',256,346,480);
+  }else{
+    c.textAlign='center';c.fillStyle='#38d68a';c.font='bold 32px sans-serif';c.fillText('MÁQUINA DE VENTA',256,34);
+    Object.keys(MINERALES).forEach((k,i)=>{
+      const M=MINERALES[k],y=80+i*38;
+      c.fillStyle=hex(M.c);c.fillRect(22,y-12,24,24);
+      c.textAlign='left';c.fillStyle='#fff6dc';c.font='bold 26px sans-serif';c.fillText(M.nombre,58,y);
+      c.textAlign='right';c.fillStyle='#ffd84a';c.fillText(M.valor+' mon.',490,y);
+    });
+    c.textAlign='center';c.fillStyle='#bfe9d8';c.font='20px sans-serif';
+    c.fillText(Object.values(TAMANOS).map(t=>t.nombre+' ×'+t.mult).join(' · '),256,288,480);
+    c.fillStyle='#ffd84a';c.font='bold 25px sans-serif';c.fillText('Mochila: '+Jugador.bolsa.length+' piezas ≈ '+valorBolsa()+' mon.',256,326,480);
+    c.fillStyle='#9cd8c0';c.font='19px sans-serif';c.fillText('Echa piezas en la bandeja o pulsa VENDER',256,360,480);
+  }
+  LM.tx.needsUpdate=true;
+}
+function venderItems(items){   // items = [{tipo,tam}] → monedas; muestra el desglose en la pantalla
+  if(!items.length)return 0;
+  if(vta.modo!=='venta'){vta.acum={};vta.total=0}
+  let tot=0;
+  for(const it of items){
+    const v=valorPieza(it),k=it.tipo+'|'+it.tam,a=vta.acum[k]||(vta.acum[k]={tipo:it.tipo,tam:it.tam,n:0,v:0});
+    a.n++;a.v+=v;tot+=v;
+  }
+  Jugador.monedas+=tot;vta.total+=tot;vta.modo='venta';vta.t=7;vta.clave='';
+  flashMon=1;chispas(MAQ.intake,0xffd84a,26);sonido(660,.12);setTimeout(()=>sonido(880,.16),110);
+  aviso('Vendido: +'+tot+' monedas','#ffd84a');
+  Bus.emit('venta',{total:tot,monedas:Jugador.monedas});
+  return tot;
+}
+function venderMochila(){
+  if(!Jugador.bolsa.length){aviso('Tu mochila está vacía','#ffd84a');sonido(140,.12);return}
+  const items=Jugador.bolsa.splice(0);Jugador.mineral=0;bolsaV++;venderItems(items);
+}
+boton(7.74,1.55,34.5,.1,.42,1.2,1,venderMochila);   // botón VENDER TODO (en la cara frontal de la máquina)
+pintarBoton(botones[botones.length-1],'VENDER TODO','#2e9a4a');
+const botonesM=botones.map(b=>b.m);
+function maquina(dt){
+  if(vta.modo==='venta'){vta.t-=dt;if(vta.t<=0){vta.modo='idle';vta.clave=''}}
+  const k=vta.modo+'|'+bolsaV+'|'+vta.total;if(k!==vta.clave){vta.clave=k;pintarMaquina()}
+  luzMaq.material.color.setHex(vta.modo==='venta'?0xffd84a:(Jugador.bolsa.length?0x38d68a:0x2a6a3a));
+}
+
+/* ---------- 5.8 BUCLE: interacción (toque/ratón/VR), piezas, minería ---------- */
+const _ip=new V(),_sf=new THREE.Sphere();
+function pulsarBoton(b){if(b.cool>0)return;b.cool=.6;b.fn()}
+function tocarMundo(){   // toque/clic en pantalla: botones de tienda/máquina y golpe a depósitos (alcance 3.6 m)
+  const hs=ray.intersectObjects(solids)[0],ds=hs?hs.distance:99;
+  const hb=ray.intersectObjects(botonesM)[0];
+  if(hb&&hb.distance<7&&hb.distance<=ds+.05){const b=botones.find(b=>b.m===hb.object);if(b)pulsarBoton(b);return true}
+  let best=null,bd=3.6;
+  for(const n of nodos){
+    if(!n.g.visible)continue;_sf.set(n.cen,n.rad);
+    const p=ray.ray.intersectSphere(_sf,_ip);
+    if(p){const d=p.distanceTo(ray.ray.origin);if(d<bd&&d<ds+.3){bd=d;best=n}}
+  }
+  if(best){picoSw=.28;golpearNodo(best,Jugador.picoEq?PICOS[Jugador.picoEq].dano:ECO.danoPuno,-1);return true}
+  return false;
+}
+function actualizarPiezas(dt){
+  const xr=renderer.xr.isPresenting;
+  for(let i=piezas.length-1;i>=0;i--){
+    const p=piezas[i],P3=p.m.position;
+    p.edad+=dt;p.nada=Math.max(0,p.nada-dt);
+    if(p.edad>ECO.vidaPieza||P3.y<-40){borrarPieza(i);continue}
+    // Boca de la mochila: soltar encima o meter con la otra mano. Lleno = rebota sin perderse.
+    p.sinBolsa=Math.max(0,(p.sinBolsa||0)-dt);
+    if(Jugador.mochilaEq&&!p.sinBolsa){
+      if(enBoca(P3,.35,.04)){
+        const esc0=TAMANOS[p.tam].esc;
+        if(guardarPieza(p)){borrarPieza(i);continue}
+        p.mano=-1;p.m.scale.setScalar(esc0);p.sinBolsa=1.5;
+      }else if(enBoca(P3,.7,.25))aroT=.2;
+    }
+    // 1) sostenida: sigue la mano suavemente
+    if(p.mano>=0){
+      const m=manos[p.mano],esc=TAMANOS[p.tam].esc;
+      if(m.apretado&&m.mano.visible){
+        const w=puntoAgarre(m);
+        if(p.prev)p.v.lerp(_f.copy(w).sub(p.prev).divideScalar(dt),.35);else p.prev=new V();
+        p.prev.copy(w);P3.lerp(w,1-Math.exp(-25*dt));
+        p.m.scale.setScalar(p.m.scale.x+(Math.min(esc,.3)-p.m.scale.x)*(1-Math.exp(-12*dt)));   // las grandes se compactan para no tapar la vista
+        if(xr&&(!Jugador.mochilaEq||mochEst==='espalda')&&P3.distanceToSquared(Espalda)<.09){if(guardarPieza(p))borrarPieza(i);else{p.mano=-1;p.m.scale.setScalar(esc)}}
+        continue;
+      }
+      // soltar
+      p.mano=-1;p.reposo=false;p.m.scale.setScalar(esc);p.v.clampLength(0,8);
+      if(!xr){
+        if(pos.distanceTo(MAQ.intake)<2.6)p.v.copy(MAQ.intake).sub(P3).divideScalar(.4).y+=1.9;   // lanzamiento asistido a la bandeja
+        else cam.getWorldDirection(p.v).multiplyScalar(2);
+      }
+    }
+    // 2) la bandeja de la máquina vende cualquier pieza suelta que entre
+    if(P3.distanceToSquared(MAQ.intake)<MAQ.radio*MAQ.radio){venderItems([{tipo:p.tipo,tam:p.tam}]);borrarPieza(i);continue}
+    // 4) física sencilla: gravedad, rebote suave, fricción al rodar
+    if(!p.reposo){
+      p.v.y-=9.5*dt;P3.addScaledVector(p.v,dt);
+      const vy=p.v.y,s=colisionar(P3,p.v,p.r,0);
+      if(s){const f=Math.exp(-4*dt);p.v.x*=f;p.v.z*=f;if(vy<-1.2)p.v.y=-vy*.35}   // rebote ligero
+      p.m.rotation.x+=p.v.z*dt*1.5;p.m.rotation.z-=p.v.x*dt*1.5;
+      if(s&&p.v.lengthSq()<.05){p.reposo=true;p.v.set(0,0,0)}
+    }
+  }
+}
+function botonesEco(dt){
+  for(const b of botones)b.cool=Math.max(0,b.cool-dt);
+  if(!renderer.xr.isPresenting)return;
+  for(const h of vr){   // VR: "picar" un botón con la mano (toque rápido)
+    if(!h.pad)continue;const m=manos[h.i],w=m.mano.position;
+    if(m.vel<.8)continue;
+    for(const b of botones)if(b.cool<=0&&w.distanceToSquared(b.pos)<.09){pulsarBoton(b);haptico(h.i,.6,40)}
+  }
+}
+function economia(dt){
+  if(dt<=0)return;
+  actualizarMochilaVis();actualizarDedos(dt);actualizarPico(dt);actualizarMochila(dt);if(jugando)intentarAgarrar();
+  if(jugando){actualizarPiezas(dt);botonesEco(dt);maquina(dt);pintarTienda()}
+  actualizarChispas(dt);actualizarBarra(dt);
+  llenaFlash=Math.max(0,llenaFlash-dt);flashMon=Math.max(0,flashMon-dt);
+  avisoT-=dt;if(avisoT<=0)$('aviso').style.opacity=0;
+  hudEco();
+}
+function minar(dt){
+  if(dt<=0)return;
+  const xr=renderer.xr.isPresenting;
+  for(const n of nodos){
+    if(n.cool>0)n.cool-=dt;
+    if(!n.g.visible){if((n.resp-=dt)<=0){n.g.visible=true;n.vida=n.max;n.cool=.5}continue}
+    n.sac=Math.max(0,n.sac-dt);n.flash=Math.max(0,n.flash-dt*3);
+    n.g.scale.setScalar(n.esc*(.8+.2*n.vida/n.max)*(1+n.flash*.1));   // se va encogiendo al romperse
+    n.g.position.set(n.px+(n.sac>0?(Math.random()-.5)*.08:0),n.py,n.pz+(n.sac>0?(Math.random()-.5)*.08:0));
+    n.mt.emissiveIntensity=MINERALES[n.tipo].emi+n.flash*2.2;
+  }
+  // Pico en la mano (VR): el golpe cuenta si la cabeza del pico se mueve rápido contra el depósito
+  if(xr&&picoMano>=0&&Jugador.picoEq&&picoV>2.2){
+    const dano=PICOS[Jugador.picoEq].dano*(picoV>5.5?1.35:1);
+    for(const n of nodos)if(n.g.visible&&n.cool<=0&&picoPrev.distanceTo(n.cen)<n.rad+.25)golpearNodo(n,dano,picoMano);
+  }
+  // Manos desnudas (como antes, pero con poco daño: compra un pico)
+  manos.forEach((m,i)=>{
+    const w=m.mano.position;if(!m.prev)m.prev=new V();
+    const v=w.distanceTo(m.prev)/dt;m.prev.copy(w);m.vel=v;
+    if(!m.mano.visible||(xr&&i===picoMano))return;
+    for(const n of nodos){
+      if(!n.g.visible||n.cool>0||w.distanceTo(n.cen)>n.rad*.8+.12)continue;
+      if(v>1.8||(m.ancla&&m.ancla.distanceTo(n.cen)<n.rad))golpearNodo(n,ECO.danoPuno,xr?i:-1);
+    }
+  });
+}
+
+/* ---------- 5.9 HUD ---------- */
+function hudEco(){
+  const el=$('hud2');
+  texto(el,'Monedas: '+Jugador.monedas+' · Mochila: '+pesoMochila()+'/'+capMax()+' ('+Jugador.bolsa.length+' pzs'+(Jugador.mochilaEq?', '+lugarMoch():'')+') · '+(Jugador.picoEq?PICOS[Jugador.picoEq].nombre:'Sin pico'));
+  el.style.color=llenaFlash>0?'#ff7070':(flashMon>0?'#ffd84a':'');
+}
+function reiniciarEconomia(){
+  Object.assign(Jugador,{monedas:ECO.monedasIni,bolsa:[],mineral:0,picos:{},mochilas:{},picoEq:null,mochilaEq:null});
+  piezas.splice(0).forEach(p=>scene.remove(p.m));
+  nodos.forEach(n=>{n.vida=n.max;n.g.visible=true;n.cool=0;n.resp=0});
+  picoMano=-1;bolsaV++;vta.modo='idle';vta.clave='';tiendaK='';visPico();visMochila();
+}
+reiniciarEconomia();
+
+/* =====================================================
+   6. FÍSICA (colisión con rebote)
+   ===================================================== */
+const _q=new V(),_n=new V();
+// Núcleo de colisión: empuja una esfera (centro p, radio r) fuera de las cajas, deslizando por la normal.
+// Si el centro quedó DENTRO de una caja (movimiento muy rápido) sale por la cara más cercana, nunca por arriba de un muro alto.
+// Dos pasadas para esquinas. cb(normal,caja) se llama en cada contacto.
+function resolver(p,r,cb){
+  let hit=false;
+  for(let it=0;it<2;it++){
+    let mov=false;
+    for(const s of solids){
+      const b=s.aabb;if(p.x<b.min.x-r||p.x>b.max.x+r||p.y<b.min.y-r||p.y>b.max.y+r||p.z<b.min.z-r||p.z>b.max.z+r)continue;b.clampPoint(p,_q);_n.copy(p).sub(_q);const d=_n.length();
+      if(d>=r)continue;
+      if(d<1e-5){
+        const c=[p.x-b.min.x,b.max.x-p.x,p.y-b.min.y,b.max.y-p.y,p.z-b.min.z,b.max.z-p.z];
+        let k=0;for(let i=1;i<6;i++)if(c[i]<c[k])k=i;
+        _n.set(0,0,0);_n.setComponent(k>>1,k&1?1:-1);p.addScaledVector(_n,c[k]+r);
+      }else{_n.divideScalar(d);p.addScaledVector(_n,r-d)}
+      hit=mov=true;cb(_n,s);
+    }
+    if(!mov)break;
+  }
+  return hit;
+}
+// Cuerpo: resuelve, quita la velocidad contra la normal (desliza), rebota con restitución e (0 = sin rebote)
+// y, si esc, sube solo bordes bajos (CFG.escalon) al caminar contra ellos.
+function colisionar(p,v,r,e=0,esc=false){
+  let suelo=false;
+  resolver(p,r,(n,s)=>{
+    const vn=v.dot(n);let rb=1;
+    if(vn<0){if(e&&-vn>CFG.rebMin)rb=1+e*(n.y>.5?1:.4);v.addScaledVector(n,-vn*rb)}
+    if(n.y>.6&&rb===1)suelo=true;
+    if(esc&&Math.abs(n.y)<.3){const h=s.aabb.max.y-(p.y-r);if(h>.02&&h<CFG.escalon){p.y=s.aabb.max.y+r;if(v.y<0)v.y=0}}
+  });
+  return suelo;
+}
+const frenar=dt=>{
+  if(enSuelo){const f=Math.exp(-P('friccion')*dt);vel.x*=f;vel.z*=f}
+  vel.multiplyScalar(Math.exp(-(CFG.dampAire+CFG.dragCuad*vel.length())*dt));   // arrastre lineal + cuadrático
+  if(vel.y<-16)vel.y=-16;   // velocidad terminal de caída
+};
+
+const pos=new V(),vel=new V(),destino=new V();
+let yaw=0,pitch=-.15,jugando=false,t=0,enSuelo=false;
+const ray=new THREE.Raycaster();
+const matYema=mat(0x243b3a);
+const caja=(w,h,d,mt,x,y,z,padre)=>{const k=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mt);k.position.set(x,y,z);padre.add(k);return k};
+const manos=[-1,1].map(lado=>{
+  const mano=new THREE.Mesh(new THREE.BoxGeometry(.14,.065,.12),mat(0x2fa8a0));   // palma (los dedos comparten su material)
+  const mt=mano.material,dedos=[];
+  caja(.1,.055,.05,mt,0,0,.08,mano);   // muñeca
+  // dedos apuntando a -z, palma hacia -y; el pulgar va en el lado interior (-lado)
+  [{n:'pulgar',x:-lado*.075,z:.015,g:.044,l1:.06,l2:.05},
+   {n:'indice',x:-lado*.040,z:-.058,g:.040,l1:.065,l2:.055},
+   {n:'tercero',x:lado*.040,z:-.058,g:.044,l1:.07,l2:.058}].forEach(d=>{
+    const base=new THREE.Group(),med=new THREE.Group();base.position.set(d.x,0,d.z);base.rotation.order='YXZ';mano.add(base);
+    caja(d.g,d.g,d.l1,mt,0,0,-d.l1/2,base);med.position.z=-d.l1;base.add(med);
+    caja(d.g*.86,d.g*.86,d.l2,mt,0,0,-d.l2/2,med);
+    caja(d.g*.95,d.g*.5,d.l2*.55,matYema,0,-d.g*.3,-d.l2*.7,med);
+    dedos.push({n:d.n,base,med,c:0});
+  });
+  const brazo=new THREE.Mesh(new THREE.CylinderGeometry(.045,.07,1,8),mat(0x1d6964));
+  scene.add(mano,brazo);
+  return{lado,mano,brazo,ancla:null,dedos,vel:0,entrada:0,apretado:false,ventana:0};
+});
+
+/* ---------- DEDOS (Meta Quest, mapeo xr-standard) Y AGARRE ---------- */
+const AGARRE={entra:.55,sale:.35,suavizado:18};
+function actualizarDedos(dt){
+  const k=1-Math.exp(-AGARRE.suavizado*dt);
+  manos.forEach((m,i)=>{
+    const b=(vr[i].pad&&vr[i].pad.buttons)||[];
+    const valor=j=>b[j]?Math.min(1,Math.max(0,b[j].value)):0;
+    const meta={
+      indice:valor(0),                                                  // buttons[0]: gatillo
+      tercero:valor(1),                                                 // buttons[1]: grip
+      pulgar:(b[4]&&b[4].pressed)||(b[5]&&b[5].pressed)?1:0             // buttons[4] A/X, [5] B/Y de respaldo
+    };
+    for(const d of m.dedos){
+      d.c+=(meta[d.n]-d.c)*k;const c=d.c;
+      if(d.n==='pulgar'){d.base.rotation.set(-.05-c*.75,m.lado*(.85-c*.55),0);d.med.rotation.x=-c*.9}
+      else{d.base.rotation.x=-.08-c*(d.n==='indice'?1.2:1.3);d.med.rotation.x=-.05-c*1.4}
+    }
+    m.entrada=Math.max(meta.indice,meta.tercero);   // agarrar: gatillo o grip
+    m.ventana=Math.max(0,m.ventana-dt);
+    if(!m.apretado&&m.entrada>AGARRE.entra){m.apretado=true;m.ventana=.25}
+    else if(m.apretado&&m.entrada<AGARRE.sale){m.apretado=false;m.ventana=0}
+  });
+}
+const sosteniendo=i=>piezas.find(p=>p.mano===i);
+const _f=new V(),_o=new V();
+const puntoAgarre=m=>_o.set(0,-.07,-.09).applyQuaternion(m.mano.quaternion).add(m.mano.position);
+function intentarAgarrar(){
+  manos.forEach((m,i)=>{
+    if(!m.ventana||!m.mano.visible||sosteniendo(i)||(renderer.xr.isPresenting&&picoMano===i))return;
+    let mejor=null,md=1e9;
+    for(const p of piezas){
+      if(p.mano>=0)continue;
+      const d=puntoAgarre(m).distanceTo(p.m.position)-p.r;
+      if(d<.2&&d<md){md=d;mejor=p}
+    }
+    if(!mejor&&!renderer.xr.isPresenting){   // escritorio/táctil: alcance asistido hacia donde miras (2.6 m)
+      cam.getWorldDirection(_f);md=.8;
+      for(const p of piezas){
+        if(p.mano>=0)continue;
+        const d=p.m.position.clone().sub(cam.position),l=d.length(),a=d.normalize().dot(_f);
+        if(l<2.6&&a>md){md=a;mejor=p}
+      }
+    }
+    if(!mejor)return;
+    mejor.mano=i;mejor.reposo=false;mejor.nada=0;mejor.v.set(0,0,0);mejor.prev=null;m.ventana=0;
+    aviso('Agarraste '+MINERALES[mejor.tipo].nombre+' · '+TAMANOS[mejor.tam].nombre,hex(MINERALES[mejor.tipo].c));
+    haptico(i,.5,30);sonido(380,.05);
+  });
+}
+const cv=renderer.domElement;
+/* ---------- Colocación inicial (solo al empezar partida) ---------- */
+function irAlSpawn(){destino.copy(MAPA.spawn.hub);pos.copy(destino);vel.set(0,0,0);rig.rotation.set(0,0,0);colocar=true}
+
+/* =====================================================
+   8. BICHOS
+   ===================================================== */
+const bichos=[0,1,2].map(()=>{
+  const g=new THREE.Group();
+  const cuerpo=new THREE.Mesh(new THREE.SphereGeometry(.5,14,10),mat(0xff5d8f));
+  g.add(cuerpo);
+  for(const x of[-.18,.18]){
+    const ojo=new THREE.Mesh(new THREE.SphereGeometry(.09,8,8),mat(0x1a1a1a));
+    ojo.position.set(x,.12,.46);g.add(ojo);
+  }
+  scene.add(g);
+  return{g,cuerpo,v:new V(),dir:0,libre:true};
+});
+const BICHOS_INI=[[-18,.5,-1],[16,.5,18],[30,-7.4,-36]];   // el último vive en la cueva
+
+function empezar(){
+  t=0;reiniciarEconomia();irAlSpawn();
+  BICHOS_INI.forEach(([x,y,z],i)=>{
+    const b=bichos[i];b.g.position.set(x,y,z);b.v.set(0,0,0);b.libre=true;
+    b.cuerpo.material.color.set(0xff5d8f);
+  });
+  $('menu').style.display='none';jugando=true;
+}
+
+function ganar(){
+  jugando=false;
+  let mejor=t;
+  try{mejor=Math.min(t,+localStorage.getItem('salto')||t);localStorage.setItem('salto',mejor)}catch(e){}
+  $('msg').textContent=`¡Los atrapaste en ${t.toFixed(1)} s! Mejor tiempo: ${mejor.toFixed(1)} s`;
+  $('menu').style.display='flex';
+}
+
+function moverBichos(dt){
+  let quedan=0;
+  for(const b of bichos){
+    if(!b.libre)continue;
+    const p=b.g.position,d=p.distanceTo(pos);
+    if(d<(renderer.xr.isPresenting?1:1.5)||(renderer.xr.isPresenting&&vr.some(h=>h.punta.distanceTo(p)<.65))){b.libre=false;b.cuerpo.material.color.set(0xffb23e);continue}
+    quedan++;
+    if(d<8)b.dir=Math.atan2(p.x-pos.x,p.z-pos.z)+Math.sin(t*2+quedan)*.8;
+    else if(Math.random()<dt*.6)b.dir=Math.random()*6.28;
+    const cueva=p.y<MAPA.techoCueva;
+    const fuera=Math.abs(p.x)>36||(cueva?(p.z>-22||p.z<-38):(p.z>23||p.z<-18));
+    if(fuera)b.dir=Math.atan2(-p.x,(cueva?-30:8)-p.z);
+    const s=d<8?3.6:1.8;
+    b.v.x=Math.sin(b.dir)*s;b.v.z=Math.cos(b.dir)*s;b.v.y-=13*dt;
+    p.addScaledVector(b.v,dt);
+    if(colisionar(p,b.v,.5)&&Math.random()<dt*.8)b.v.y=6;
+    b.g.rotation.y=b.dir;
+  }
+  texto($('quedan'),'Quedan '+quedan+' · Mineral '+Jugador.mineral);
+  texto($('tiempo'),t.toFixed(1)+' s');
+  if(!quedan)ganar();
+}
+
+const arriba=new V(0,1,0);
+/* =====================================================
+   9. META QUEST (WebXR)
+   ===================================================== */
+const rig=new THREE.Group();scene.add(rig);rig.add(cam);
+renderer.xr.enabled=true;
+renderer.xr.setReferenceSpaceType('local-floor');
+const lienzo=document.createElement('canvas');lienzo.width=512;lienzo.height=176;
+const tex=new THREE.CanvasTexture(lienzo);
+const cartel=new THREE.Mesh(new THREE.PlaneGeometry(.8,.275),new THREE.MeshBasicMaterial({map:tex,transparent:true,depthTest:false,fog:false}));
+cartel.position.set(0,.3,-1.2);cartel.renderOrder=9;cartel.visible=false;cam.add(cartel);
+let textoPrevio='';
+function escribir(a,b,d3){
+  const k=a+'|'+b+'|'+d3;if(k===textoPrevio)return;textoPrevio=k;
+  const c=lienzo.getContext('2d');c.clearRect(0,0,512,176);
+  c.textAlign='center';c.lineWidth=6;c.strokeStyle='#000';c.fillStyle='#fff6dc';
+  c.font='bold 38px sans-serif';c.strokeText(a,256,48,500);c.fillText(a,256,48,500);
+  c.font='bold 28px sans-serif';c.strokeText(b,256,100,500);c.fillText(b,256,100,500);
+  if(d3){c.font='bold 28px sans-serif';c.strokeText(d3,256,148,500);c.fillText(d3,256,148,500)}
+  tex.needsUpdate=true;
+}
+const vr=[0,1].map(i=>{
+  const grip=renderer.xr.getControllerGrip(i),ctl=renderer.xr.getController(i);rig.add(grip,ctl);
+  const h={grip,ctl,i,pad:null,lado:i?1:-1,n:new V(),punta:new V(),prev:null,fin0:null,toca:false};
+  ctl.addEventListener('connected',e=>{h.pad=e.data.gamepad;h.lado=e.data.handedness==='left'?-1:1;
+    const m=manos[h.i];if(m.lado!==h.lado){m.lado=h.lado;m.mano.children.forEach(c=>c.position.x*=-1)}});
+  ctl.addEventListener('disconnected',()=>{h.pad=null});
+  ctl.addEventListener('selectstart',()=>{if(!jugando)empezar()});
+  return h;
+});
+let colocar=false,girado=false;
+const cabeza=()=>{rig.updateMatrixWorld(true);return cam.position.clone().applyMatrix4(rig.matrixWorld)};
+
+// Mueve la esfera del cuerpo en subpasos de 10 cm (sin atravesar paredes a alta velocidad)
+function moverCuerpo(cuerpo,paso,rebota){
+  const k=Math.ceil(paso.length()/.1)||1;
+  for(let i=0;i<k;i++){
+    cuerpo.addScaledVector(paso,1/k);
+    if(colisionar(cuerpo,vel,.3,rebota?P('rebote'):0,true))enSuelo=true;
+    const testa=cuerpo.clone();testa.y+=.5;const t0=testa.clone();
+    colisionar(testa,vel,.2);cuerpo.add(testa.sub(t0));
+  }
+}
+/* ---------- LOCOMOCIÓN CON LAS MANOS ---------- */
+const RM=.09,ALCANCE=1.15;   // radio de la mano (m) y alargamiento del brazo
+const hist=[],inercia=new V();let tocaba=false;
+function soltarAnclas(){vr.forEach(h=>{h.toca=false;h.prev=h.fin0=null});hist.length=0;inercia.set(0,0,0);tocaba=false}
+// Lleva la mano de a hasta b en pasos cortos, deslizando sobre lo que toque (evita atravesar)
+function barrer(a,b,h){
+  const p=a.clone(),paso=b.clone().sub(a),k=Math.ceil(paso.length()/.05)||1;let toca=false;
+  paso.divideScalar(k);
+  for(let i=0;i<k;i++){p.add(paso);if(resolver(p,RM,(v,s)=>{h.n.copy(v);h.s=s}))toca=true}
+  return{p,toca};
+}
+function fisicaVR(dt,frame){
+  // Pose de la cabeza leída del XRFrame actual (espacio local del rig)
+  const pose=frame&&frame.getViewerPose(renderer.xr.getReferenceSpace());
+  if(!pose)return;
+  const tp=pose.transform.position,to=pose.transform.orientation;
+  cam.position.set(tp.x,tp.y,tp.z);cam.quaternion.set(to.x,to.y,to.z,to.w);
+  if(colocar){
+    rig.position.add(destino.clone().add(new V(0,.5,0)).sub(cabeza()));
+    soltarAnclas();colocar=false;
+  }
+  // Giro por pasos (no desplaza)
+  const der=vr.find(h=>h.pad&&h.lado===1),eje=der?der.pad.axes[2]||0:0;
+  if(Math.abs(eje)>.7&&!girado){
+    const a=cabeza();rig.rotation.y-=Math.sign(eje)*Math.PI/6;rig.position.add(a.sub(cabeza()));
+    vr.forEach(h=>h.fin0=null);girado=true;
+  }else if(Math.abs(eje)<.3)girado=false;
+
+  const cuerpo=cabeza();cuerpo.y-=.5;
+  const antesCuerpo=cuerpo.clone();
+  // 1) Vuelo libre: gravedad, damping, fricción y rebote (si ninguna mano sostenía)
+  if(!tocaba){
+    vel.y-=P('gravedad')*dt;frenar(dt);enSuelo=false;
+    moverCuerpo(cuerpo,vel.clone().multiplyScalar(dt),true);
+  }
+  // 2) Manos: contacto, -handDelta y corrección de penetración
+  const desp=cuerpo.clone().sub(antesCuerpo),mov=new V(),corr=new V();let nT=0,hPared=false,nMantle=0;const _mv=new V();
+  for(const h of vr){
+    if(!h.pad||!h.grip.visible){h.toca=false;h.prev=h.fin0=null;continue}
+    const local=h.grip.position.clone().sub(cam.position).multiplyScalar(ALCANCE).add(cam.position);
+    const delta=h.prev?local.clone().sub(h.prev).applyQuaternion(rig.quaternion):new V();
+    h.prev=local.clone();
+    if(delta.length()>.5)delta.set(0,0,0);   // salto de tracking
+    const meta=local.applyQuaternion(rig.quaternion).add(rig.position).add(desp);
+    const r=barrer(h.fin0||meta,meta,h);
+    let toca=r.toca||resolver(r.p,RM,(v,s)=>{h.n.copy(v);h.s=s});
+    if(!toca&&h.toca)toca=resolver(meta.clone(),RM+.02,(v,s)=>{h.n.copy(v);h.s=s});   // histéresis de 2 cm
+    if(toca&&delta.dot(h.n)>.006)toca=false;                              // la mano se levanta: soltar
+    if(toca){
+      const m=delta.clone().negate();
+      if(!h.toca)m.addScaledVector(h.n,-m.dot(h.n));   // primer contacto: solo lo tangencial
+      if(m.length()<.0015)m.set(0,0,0);                // vibración del tracking
+      if(Math.abs(h.n.y)<.55){                         // pared o borde vertical: agarre de escalada
+        hPared=true;
+        if(m.y>0)m.y*=1+P('trepar');                   // tirar hacia abajo = impulso firme hacia arriba
+        const top=h.s&&h.s.aabb?h.s.aabb.max.y:-99;
+        if(m.y>.002&&r.p.y>top-.32&&r.p.y<top+.12){nMantle++;_mv.x-=h.n.x;_mv.z-=h.n.z}   // mano en el filo superior: trepar encima
+      }
+      const pen=r.p.clone().sub(meta).sub(m).dot(h.n);
+      mov.add(m);if(pen>0)corr.addScaledVector(h.n,pen);nT++;
+      const a=h.pad.hapticActuators;if(!h.toca&&a&&a[0])a[0].pulse(.3,25);
+    }
+    h.toca=toca;
+  }
+  // 3) Mover el rig / conservar impulso
+  if(nT){
+    const paso=mov.add(corr).divideScalar(nT).clampLength(0,.4);
+    if(nMantle){_mv.y=0;if(_mv.lengthSq()>1e-6)_mv.normalize();paso.y+=P('mantle')*dt;paso.addScaledVector(_mv,P('mantle')*.7*dt)}   // apoyo arriba y adelante
+    if(!tocaba){inercia.set(vel.x,0,vel.z);hist.length=0}
+    hist.push(paso.clone().divideScalar(dt));if(hist.length>4)hist.shift();
+    inercia.multiplyScalar(Math.exp(-(hPared?P('agarrePared'):6)*dt));   // en pared el deslizamiento se apaga rápido         // deslizamiento que se apaga suave
+    paso.addScaledVector(inercia,dt);
+    vel.set(0,0,0);moverCuerpo(cuerpo,paso,false);
+  }else if(tocaba){
+    const prom=new V();hist.forEach(v=>prom.add(v));prom.divideScalar(hist.length||1);
+    vel.copy(prom).multiplyScalar(prom.length()>1?P('impulso'):1).add(inercia.multiplyScalar(.6)).clampLength(0,P('vMax'));
+    hist.length=0;moverCuerpo(cuerpo,vel.clone().multiplyScalar(dt),true);
+  }
+  tocaba=nT>0;
+  rig.position.add(cuerpo.clone().sub(antesCuerpo));
+  pos.copy(cuerpo);
+  const c=cabeza();
+  // 4) Dibujar manos fuera de las superficies
+  for(const h of vr){
+    const m=manos[h.i];
+    m.mano.visible=m.brazo.visible=!!h.pad&&h.grip.visible;
+    if(!m.mano.visible)continue;
+    const fin=h.grip.position.clone().sub(cam.position).multiplyScalar(ALCANCE).add(cam.position).applyQuaternion(rig.quaternion).add(rig.position);
+    resolver(fin,RM,()=>{});
+    h.fin0=fin.clone();h.punta.copy(fin);m.mano.position.copy(fin);
+    h.ctl.getWorldQuaternion(m.mano.quaternion).multiply(_q2.setFromEuler(_e1.set(0,0,-h.lado*1.3,'XYZ')));
+    const hombro=new V(h.lado*.22,-.25,0).applyAxisAngle(arriba,rig.rotation.y+cam.rotation.y).add(c);
+    const v=fin.clone().sub(hombro);
+    m.brazo.position.copy(hombro).addScaledVector(v,.5);
+    m.brazo.scale.y=v.length();
+    m.brazo.quaternion.setFromUnitVectors(arriba,v.normalize());
+  }
+  if(jugando){t+=dt;moverBichos(dt)}
+  escribir(jugando?$('quedan').textContent+'  ·  '+t.toFixed(1)+' s':'¡Ganaste! Aprieta el gatillo',
+    'Explorador · '+zona,
+    avisoT>0?avisoV:'Monedas '+Jugador.monedas+' · Mochila '+pesoMochila()+'/'+capMax()+(Jugador.mochilaEq?' ('+lugarMoch()+')':''));
+}
+
+/* ---------- Detección de WebXR y botón "Entrar a VR" ---------- */
+const botonVR=$('vr'),infoVR=$('vrinfo');
+const SIN_VR='VR no detectado en este navegador — Ábrelo en Meta Quest Browser';
+function estadoVR(ok,msg){
+  if(botonVR){botonVR.disabled=!ok;botonVR.textContent=ok?'Entrar a VR':'VR no disponible'}
+  if(infoVR)infoVR.textContent=msg||'';
+}
+async function detectarVR(){
+  try{
+    if(!window.isSecureContext)return estadoVR(false,SIN_VR+' (la página debe abrirse con https o localhost)');
+    if(!navigator.xr)return estadoVR(false,SIN_VR);
+    const ok=await Promise.race([navigator.xr.isSessionSupported('immersive-vr'),new Promise(r=>setTimeout(r,5000,false))]);
+    estadoVR(ok,ok?'':SIN_VR);
+  }catch(e){console.warn('Detección WebXR:',e);estadoVR(false,SIN_VR)}
+}
+async function entrarVR(){
+  let sesion=null;botonVR.disabled=true;
+  try{
+    sesion=await navigator.xr.requestSession('immersive-vr',{optionalFeatures:['local-floor','bounded-floor','hand-tracking']});
+    sesion.addEventListener('end',()=>{
+      jugando=false;cartel.visible=false;rig.position.set(0,0,0);rig.rotation.set(0,0,0);
+      const menu=$('menu');if(menu)menu.style.display='flex';
+      estadoVR(true);resize();
+    });
+    await renderer.xr.setSession(sesion);
+    empezar();cartel.visible=true;
+  }catch(e){
+    console.warn('No se pudo iniciar VR:',e);
+    if(sesion)sesion.end().catch(()=>{});
+    estadoVR(true,'No se pudo iniciar VR: '+e.message+'. Pulsa de nuevo para reintentar.');
+  }
+}
+if(botonVR)botonVR.addEventListener('click',entrarVR);
+if(navigator.xr&&navigator.xr.addEventListener)navigator.xr.addEventListener('devicechange',detectarVR);
+detectarVR();
+
+/* =====================================================
+   10. BUCLE PRINCIPAL
+   ===================================================== */
+let antes=null;
+pos.copy(MAPA.spawn.hub);destino.copy(MAPA.spawn.hub);
+cam.position.set(0,1.6,31);   // vista de fondo tras el menú
+renderer.setAnimationLoop((ahora,frame)=>{
+  const dt=antes===null?0:Math.max(0,Math.min((ahora-antes)/1000,.05));antes=ahora;
+  if(renderer.xr.isPresenting&&dt>0){
+    fisicaVR(dt,frame);
+    actualizarZona(dt);minar(dt);economia(dt);
+    for(let i=efectos.length-1;i>=0;i--){const e=efectos[i];e.t+=dt;e.m.scale.setScalar(1+e.t*7);e.m.material.opacity=Math.max(0,1-e.t/.5);
+      if(e.t>.5){scene.remove(e.m);e.m.material.dispose();efectos.splice(i,1)}}
+    flashHud=Math.max(0,flashHud-dt);
+  }
+  vida();
+  renderer.render(scene,cam);
+});
+</script>
+</body>
+</html>
